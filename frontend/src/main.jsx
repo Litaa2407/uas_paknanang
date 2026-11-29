@@ -52,6 +52,16 @@ function storedToken() {
   return savedToken;
 }
 
+function cachedCampaigns() {
+  try {
+    const cached = sessionStorage.getItem('campaigns');
+    const campaigns = cached ? JSON.parse(cached) : null;
+    return Array.isArray(campaigns) ? campaigns : null;
+  } catch {
+    return null;
+  }
+}
+
 function roleFromToken(token) {
   return claimsFromToken(token).role || '';
 }
@@ -401,7 +411,8 @@ function CampaignCard({ campaign, index, completed = false }) {
 }
 
 function AppContent({ showDialog }) {
-  const [campaigns, setCampaigns] = useState([]);
+  const [initialCampaigns] = useState(cachedCampaigns);
+  const [campaigns, setCampaigns] = useState(initialCampaigns || []);
   const [campaignEngagement, setCampaignEngagement] = useState(null);
   const [campaignEngagementLoading, setCampaignEngagementLoading] = useState(false);
   const [campaignEngagementError, setCampaignEngagementError] = useState('');
@@ -424,7 +435,7 @@ function AppContent({ showDialog }) {
   const [fundUpdateLoading, setFundUpdateLoading] = useState(false);
   const [campaignSearch, setCampaignSearch] = useState('');
   const [campaignPage, setCampaignPage] = useState(1);
-  const [campaignsLoading, setCampaignsLoading] = useState(true);
+  const [campaignsLoading, setCampaignsLoading] = useState(initialCampaigns === null);
   const [campaignsError, setCampaignsError] = useState('');
   const [token, setToken] = useState(storedToken);
   const [userRole, setUserRole] = useState(() => roleFromToken(storedToken()));
@@ -461,7 +472,9 @@ function AppContent({ showDialog }) {
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [authMode, setAuthMode] = useState('login');
+  const [authMode, setAuthMode] = useState(() => (
+    new URLSearchParams(window.location.search).get('mode') === 'register' ? 'register' : 'login'
+  ));
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
   const [title, setTitle] = useState('');
@@ -481,6 +494,7 @@ function AppContent({ showDialog }) {
   const donationPageMatch = window.location.pathname.match(/^\/campaign\/(\d+)\/donate\/?$/);
   const donationCampaignId = donationPageMatch?.[1];
   const isDonationPage = Boolean(donationCampaignId);
+  const isAuthPage = window.location.pathname === '/login';
   const campaignDetailMatch = window.location.pathname.match(/^\/campaign\/(\d+)\/?$/);
   const detailCampaignId = campaignDetailMatch?.[1];
   const isDetailPage = Boolean(detailCampaignId);
@@ -726,14 +740,30 @@ function AppContent({ showDialog }) {
 
   async function loadCampaigns() {
     try {
-      const result = await gql('{ campaigns { id title description target collected status media { id mediaType contentType } } }');
+      const campaignFields = 'id title description target collected status media { id mediaType contentType }';
+      const result = isDetailPage
+        ? await gql(`{ campaign(id: ${Number(detailCampaignId)}) { ${campaignFields} } }`)
+        : await gql(`{ campaigns { ${campaignFields} } }`);
       if (result.errors) {
         setCampaignsError('Campaign belum dapat dimuat. Coba muat ulang halaman.');
         return [];
       }
-      if (result.data?.campaigns) {
-        setCampaigns(result.data.campaigns);
-        return result.data.campaigns;
+      const loadedCampaigns = isDetailPage
+        ? result.data?.campaign ? [result.data.campaign] : []
+        : result.data?.campaigns;
+      if (loadedCampaigns) {
+        setCampaigns(loadedCampaigns);
+        const cached = cachedCampaigns() || [];
+        const campaignsToCache = isDetailPage
+          ? [...cached.filter((campaign) => String(campaign.id) !== detailCampaignId), ...loadedCampaigns]
+          : loadedCampaigns;
+        try {
+          sessionStorage.setItem('campaigns', JSON.stringify(campaignsToCache));
+        } catch {
+          // Campaign data still works when browser storage is unavailable.
+        }
+        setCampaignsError('');
+        return loadedCampaigns;
       }
       return [];
     } catch {
@@ -1216,6 +1246,84 @@ function AppContent({ showDialog }) {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    let reconnectTimer;
+    let reconnectDelay = 1000;
+    let hasConnected = false;
+    let socket;
+
+    function connect() {
+      if (!active) return;
+
+      const localGateway = ['localhost', '127.0.0.1'].includes(window.location.hostname)
+        ? `${window.location.protocol}//${window.location.hostname}:8000`
+        : window.location.origin;
+      const socketURL = new URL(GATEWAY || localGateway, window.location.href);
+      socketURL.protocol = socketURL.protocol === 'https:' ? 'wss:' : 'ws:';
+      socketURL.pathname = `${socketURL.pathname.replace(/\/+$/, '')}/ws/donasi`;
+      socketURL.search = '';
+
+      const connection = new WebSocket(socketURL);
+      socket = connection;
+      connection.addEventListener('open', () => {
+        reconnectDelay = 1000;
+        if (hasConnected) {
+          loadCampaigns();
+        }
+        if (hasConnected && token && userRole === 'ADMIN') {
+          loadPendingCampaigns().catch((error) => {
+            console.error('Gagal menyinkronkan daftar campaign menunggu:', error);
+          });
+        }
+        hasConnected = true;
+      });
+      connection.addEventListener('message', (message) => {
+        let payload;
+        try {
+          payload = JSON.parse(message.data);
+        } catch (error) {
+          console.error('Pesan WebSocket tidak valid:', error);
+          return;
+        }
+
+        const campaignEvents = ['CAMPAIGN_CREATED', 'CAMPAIGN_APPROVED'];
+        const donationEvents = ['NEW_DONATION', 'SIMULATED_DONATION'];
+        if (![...campaignEvents, ...donationEvents].includes(payload.event)) return;
+
+        loadCampaigns();
+        if (campaignEvents.includes(payload.event) && token && userRole === 'ADMIN') {
+          loadPendingCampaigns().catch((error) => {
+            console.error('Gagal memperbarui daftar campaign menunggu:', error);
+          });
+        }
+        if (donationEvents.includes(payload.event)) {
+          setCampaignEngagementRefresh((refresh) => refresh + 1);
+          if (isDonasikuPage && token && userRole === 'DONATUR') {
+            loadDonorDonations();
+          }
+          const campaignId = isDetailPage ? detailCampaign?.id : isDonationPage ? donationCampaignId : null;
+          if (campaignId && String(campaignId) === String(payload.campaign_id) && token && userRole === 'DONATUR') {
+            loadPendingDonations(campaignId);
+          }
+        }
+      });
+      connection.addEventListener('close', () => {
+        if (!active) return;
+        reconnectTimer = window.setTimeout(connect, reconnectDelay);
+        reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+      });
+      connection.addEventListener('error', () => connection.close());
+    }
+
+    connect();
+    return () => {
+      active = false;
+      window.clearTimeout(reconnectTimer);
+      socket?.close();
+    };
+  }, [adminCampaignId, detailCampaign?.id, donationCampaignId, isDetailPage, isDonasikuPage, isDonationPage, token, userRole]);
+
+  useEffect(() => {
     if (!isDetailPage || !detailCampaign) {
       setCampaignEngagement(null);
       setCampaignEngagementError('');
@@ -1302,7 +1410,7 @@ function AppContent({ showDialog }) {
     }
   }, [adminCampaignId, isAdminCampaignPage, token, userRole]);
 
-  if (!token) {
+  if (!token && (isAuthPage || isDonationPage || isDonasikuPage || isCreatePage || isAdminCampaignPage)) {
     return (
       <main className="auth-page">
         <section className="auth-layout">
@@ -1949,8 +2057,17 @@ function AppContent({ showDialog }) {
             <span>donasi<span className="brand-light">bersama</span></span>
           </a>
           <div className="header-account">
-            <AccountIdentity name={accountName} email={accountEmail} role={userRole} />
-            <button className="logout-button" onClick={logout}>Keluar</button>
+            {token ? (
+              <>
+                <AccountIdentity name={accountName} email={accountEmail} role={userRole} />
+                <button className="logout-button" onClick={logout}>Keluar</button>
+              </>
+            ) : (
+              <>
+                <a className="donor-progress-nav" href="/login">Masuk</a>
+                <a className="create-campaign-link" href="/login?mode=register">Daftar</a>
+              </>
+            )}
           </div>
         </header>
 
@@ -2048,9 +2165,9 @@ function AppContent({ showDialog }) {
                 ))}
               </nav>
               <section className="campaign-detail-tab-panel" role="tabpanel">
-                {campaignEngagementLoading && <div className="detail-message">Memuat informasi campaign...</div>}
-                {campaignEngagementError && <p className="campaign-feedback error" role="alert">{campaignEngagementError}</p>}
-                {!campaignEngagementLoading && !campaignEngagementError && campaignDetailTab === 'story' && (
+                {campaignEngagementLoading && campaignDetailTab !== 'story' && <div className="detail-message">Memuat informasi campaign...</div>}
+                {campaignEngagementError && campaignDetailTab !== 'story' && <p className="campaign-feedback error" role="alert">{campaignEngagementError}</p>}
+                {campaignDetailTab === 'story' && (
                   <article className="campaign-tab-story">
                     <span className="section-kicker">CERITA CAMPAIGN</span>
                     <h2>Mengapa dukunganmu berarti</h2>
@@ -2356,10 +2473,19 @@ function AppContent({ showDialog }) {
               {' · '}Notifikasi: {health.notification ? `${health.notification.healthy}/${health.notification.total}` : 'Tidak diketahui'}
             </small>
           </div>
-          <AccountIdentity name={accountName} email={accountEmail} role={userRole} />
-          {userRole === 'DONATUR' && <a className="donor-progress-nav" href="/donasiku">Donasiku</a>}
-          <a className="create-campaign-link" href="/campaign/new">Ajukan campaign <span aria-hidden="true">+</span></a>
-          <button className="logout-button" onClick={logout}>Keluar</button>
+          {token && <AccountIdentity name={accountName} email={accountEmail} role={userRole} />}
+          {token && userRole === 'DONATUR' && <a className="donor-progress-nav" href="/donasiku">Donasiku</a>}
+          {token ? (
+            <>
+              <a className="create-campaign-link" href="/campaign/new">Ajukan campaign <span aria-hidden="true">+</span></a>
+              <button className="logout-button" onClick={logout}>Keluar</button>
+            </>
+          ) : (
+            <>
+              <a className="donor-progress-nav" href="/login">Masuk</a>
+              <a className="create-campaign-link" href="/login?mode=register">Daftar</a>
+            </>
+          )}
         </div>
       </header>
 

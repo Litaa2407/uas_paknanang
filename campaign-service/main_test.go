@@ -78,6 +78,34 @@ func TestAvailableDonationAmount(t *testing.T) {
 	}
 }
 
+func TestCampaignAcceptsDonationOnlyWhenActive(t *testing.T) {
+	for _, status := range []string{"MENUNGGU", "SELESAI", "DITOLAK"} {
+		if campaignAcceptsDonation(status) {
+			t.Errorf("campaignAcceptsDonation(%q) = true, want false", status)
+		}
+	}
+	if !campaignAcceptsDonation("AKTIF") {
+		t.Fatal(`campaignAcceptsDonation("AKTIF") = false, want true`)
+	}
+}
+
+func TestShouldEmitNewDonationOnlyForSettlement(t *testing.T) {
+	tests := []struct {
+		status string
+		want   bool
+	}{
+		{status: "PENDING", want: false},
+		{status: "FAILED", want: false},
+		{status: "SETTLEMENT", want: true},
+	}
+
+	for _, test := range tests {
+		if got := shouldEmitNewDonation(test.status); got != test.want {
+			t.Errorf("shouldEmitNewDonation(%q) = %v, want %v", test.status, got, test.want)
+		}
+	}
+}
+
 func TestFormatRupiah(t *testing.T) {
 	if got := formatRupiah(85000); got != "85.000" {
 		t.Fatalf("formatRupiah() = %q, want %q", got, "85.000")

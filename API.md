@@ -441,7 +441,7 @@ Request:
 }
 ```
 
-Status yang diterima: `PENDING`, `SETTLEMENT`, atau `FAILED`. `reference` harus unik. Jika status `SETTLEMENT`, nilai `campaigns.collected` ditambahkan dalam transaksi database yang sama dengan pencatatan donasi dan outbox event.
+Status yang diterima: `PENDING`, `SETTLEMENT`, atau `FAILED`. `reference` harus unik. Jika status `SETTLEMENT`, nilai `campaigns.collected` ditambahkan dan event `NEW_DONATION` dibuat dalam transaksi database yang sama. Status `PENDING` dan `FAILED` tetap dicatat tanpa membuat event `NEW_DONATION`.
 
 Contoh membuat signature untuk body yang disimpan pada `payload.json`:
 
@@ -460,7 +460,7 @@ Response sukses `202 Accepted`:
 }
 ```
 
-Status error umum: `400 Bad Request` untuk payload/signature tidak valid, `401 Unauthorized` untuk HMAC tidak valid, `404 Not Found` jika campaign settlement tidak ditemukan, dan `409 Conflict` untuk reference duplikat atau data yang melanggar constraint.
+Status error umum: `400 Bad Request` untuk payload/signature tidak valid, `401 Unauthorized` untuk HMAC tidak valid, `404 Not Found` jika campaign tidak ditemukan, dan `409 Conflict` untuk reference duplikat, data yang melanggar constraint, atau campaign yang belum aktif/ sudah selesai.
 
 Endpoint ini hanya untuk simulasi pengujian internal; pembayaran Midtrans memakai `POST /webhook/midtrans`.
 
@@ -524,6 +524,23 @@ Donasi simulasi yang dikirim dari frontend menggunakan `SIMULATED_DONATION` dan 
 ```
 
 WebSocket hanya mengirim notifikasi aktivitas kepada client yang sedang tersambung. Event history tersimpan pada tabel outbox untuk status publish, bukan sebagai API riwayat notifikasi.
+
+Frontend membuka koneksi WebSocket saat halaman dimuat, mencoba tersambung kembali otomatis jika koneksi terputus, dan memuat ulang data campaign saat menerima `CAMPAIGN_CREATED`, `CAMPAIGN_APPROVED`, `NEW_DONATION`, atau `SIMULATED_DONATION`. Contoh event persetujuan:
+
+```json
+{
+  "event_id": 13,
+  "event": "CAMPAIGN_APPROVED",
+  "campaign": {
+    "id": 10,
+    "title": "Bantuan Banjir",
+    "description": "Bantuan untuk warga terdampak",
+    "target": 25000000,
+    "collected": 0,
+    "status": "AKTIF"
+  }
+}
+```
 
 ## 10. OAuth2 internal (Gateway ke backend)
 
