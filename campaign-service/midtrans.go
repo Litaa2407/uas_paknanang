@@ -57,6 +57,12 @@ type donorDonationProgress struct {
 	Collected     int64  `json:"collected"`
 }
 
+var errCampaignNotActive = errors.New("campaign tidak aktif dan tidak dapat menerima donasi")
+
+func campaignAcceptsDonation(status string) bool {
+	return status == "AKTIF"
+}
+
 func ensureMidtransSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	statements := []string{
 		"ALTER TABLE donations ADD COLUMN IF NOT EXISTS donor_user_id BIGINT REFERENCES users(id)",
@@ -634,6 +640,10 @@ func midtransPaymentWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	status := mapMidtransStatus(providerStatus.TransactionStatus, providerStatus.FraudStatus)
 	if err := applyMidtransDonationStatus(r.Context(), notification.OrderID, status); err != nil {
+		if errors.Is(err, errCampaignNotActive) {
+			http.Error(w, errCampaignNotActive.Error(), http.StatusConflict)
+			return
+		}
 		log.Printf("gagal menyimpan notifikasi Midtrans (%s): %v", notification.OrderID, err)
 		http.Error(w, "gagal menyimpan status transaksi", http.StatusInternalServerError)
 		return
@@ -727,6 +737,16 @@ func applyMidtransDonationStatus(ctx context.Context, reference, nextStatus stri
 		return tx.Commit(ctx)
 	}
 	if nextStatus == "SETTLEMENT" {
+		var campaignStatus string
+		if err := tx.QueryRow(ctx,
+			"SELECT status FROM campaigns WHERE id=$1 FOR UPDATE",
+			campaignID,
+		).Scan(&campaignStatus); err != nil {
+			return err
+		}
+		if !campaignAcceptsDonation(campaignStatus) {
+			return errCampaignNotActive
+		}
 		if _, err := tx.Exec(ctx, "UPDATE donations SET status='SETTLEMENT' WHERE payment_reference=$1", reference); err != nil {
 			return err
 		}

@@ -1578,6 +1578,24 @@ func paymentWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 
+	var campaignStatus string
+	err = tx.QueryRow(r.Context(),
+		"SELECT status FROM campaigns WHERE id=$1 FOR UPDATE",
+		payload.CampaignID,
+	).Scan(&campaignStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		http.Error(w, "campaign tidak ditemukan", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		http.Error(w, "gagal memeriksa campaign", http.StatusInternalServerError)
+		return
+	}
+	if !campaignAcceptsDonation(campaignStatus) {
+		http.Error(w, "campaign tidak aktif dan tidak dapat menerima donasi", http.StatusConflict)
+		return
+	}
+
 	_, err = tx.Exec(r.Context(), "INSERT INTO donations(campaign_id,donor_name,amount,payment_reference,status) VALUES($1,$2,$3,$4,$5)", payload.CampaignID, payload.DonorName, payload.Amount, payload.Reference, payload.Status)
 	if err != nil {
 		var databaseError *pgconn.PgError
@@ -1610,24 +1628,30 @@ func paymentWebhook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if result.RowsAffected() == 0 {
-			http.Error(w, "campaign tidak ditemukan", http.StatusNotFound)
+			http.Error(w, "campaign tidak ditemukan atau tidak aktif", http.StatusConflict)
 			return
 		}
 	}
-	if err := addOutboxEvent(r.Context(), tx, "donation.created", map[string]interface{}{
-		"event":       "NEW_DONATION",
-		"campaign_id": payload.CampaignID,
-		"donor_name":  payload.DonorName,
-		"amount":      payload.Amount,
-	}); err != nil {
-		http.Error(w, "gagal membuat event transaksi", http.StatusInternalServerError)
-		return
+	if shouldEmitNewDonation(payload.Status) {
+		if err := addOutboxEvent(r.Context(), tx, "donation.created", map[string]interface{}{
+			"event":       "NEW_DONATION",
+			"campaign_id": payload.CampaignID,
+			"donor_name":  payload.DonorName,
+			"amount":      payload.Amount,
+		}); err != nil {
+			http.Error(w, "gagal membuat event transaksi", http.StatusInternalServerError)
+			return
+		}
 	}
 	if err := tx.Commit(r.Context()); err != nil {
 		http.Error(w, "gagal menyimpan transaksi", http.StatusInternalServerError)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted", "message": "event akan diproses secara asinkron"})
+}
+
+func shouldEmitNewDonation(status string) bool {
+	return status == "SETTLEMENT"
 }
 
 func serverTLSConfig() (*tls.Config, error) {
