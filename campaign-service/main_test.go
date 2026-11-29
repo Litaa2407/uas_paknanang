@@ -69,6 +69,22 @@ func TestGraphQLGetSupportsQuery(t *testing.T) {
 	}
 }
 
+func TestMyCampaignsRequiresAuthentication(t *testing.T) {
+	handler := graphQLHandler(buildSchema())
+	request := httptest.NewRequest(http.MethodPost, "/graphql", strings.NewReader(`{"query":"{ myCampaigns { id status } }"}`))
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+
+	handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("myCampaigns status = %d, want GraphQL response status %d", recorder.Code, http.StatusOK)
+	}
+	if !strings.Contains(recorder.Body.String(), "autentikasi diperlukan") {
+		t.Fatalf("unauthenticated myCampaigns query was not rejected: %s", recorder.Body.String())
+	}
+}
+
 func TestMapMidtransStatus(t *testing.T) {
 	tests := []struct {
 		name        string

@@ -6,6 +6,9 @@ const GATEWAY = import.meta.env.VITE_GATEWAY_URL || '';
 const HOME_CAMPAIGNS_COUNT = 3;
 const CAMPAIGNS_PER_PAGE = 9;
 const PENDING_CAMPAIGNS_PER_PAGE = 10;
+const HERO_HEADING_FIRST_LINE = 'Setiap kebaikan';
+const HERO_HEADING_SECOND_PREFIX = 'punya ';
+const HERO_HEADING_LAST_WORD = 'cerita.';
 
 function consumeOAuthRedirect() {
   const params = new URLSearchParams(window.location.hash.replace(/^#/, ''));
@@ -423,6 +426,132 @@ function CampaignCard({ campaign, index, completed = false }) {
   );
 }
 
+function HeroHeading() {
+  const headingLength = HERO_HEADING_FIRST_LINE.length + HERO_HEADING_SECOND_PREFIX.length + HERO_HEADING_LAST_WORD.length;
+  const [characterCount, setCharacterCount] = useState(() => (
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches ? headingLength : 0
+  ));
+
+  useEffect(() => {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return undefined;
+
+    let typedCharacters = 0;
+    const interval = window.setInterval(() => {
+      typedCharacters += 1;
+      setCharacterCount(typedCharacters);
+      if (typedCharacters >= headingLength) window.clearInterval(interval);
+    }, 32);
+
+    return () => window.clearInterval(interval);
+  }, [headingLength]);
+
+  const firstLineLength = HERO_HEADING_FIRST_LINE.length;
+  const secondLineCount = Math.max(0, characterCount - firstLineLength);
+  const prefixCount = Math.min(secondLineCount, HERO_HEADING_SECOND_PREFIX.length);
+  const lastWordCount = Math.max(0, secondLineCount - HERO_HEADING_SECOND_PREFIX.length);
+  const isTypingFirstLine = characterCount < firstLineLength;
+  const isTypingSecondLine = characterCount >= firstLineLength && characterCount < headingLength;
+
+  return (
+    <h1 aria-label="Setiap kebaikan punya cerita.">
+      <span className="hero-heading-visual" aria-hidden="true">
+        <span className="hero-heading-line">
+          {HERO_HEADING_FIRST_LINE.slice(0, Math.min(characterCount, firstLineLength))}
+          {isTypingFirstLine && <i className="hero-typewriter-cursor" />}
+        </span>
+        <span className="hero-heading-line">
+          {HERO_HEADING_SECOND_PREFIX.slice(0, prefixCount)}
+          <em>{HERO_HEADING_LAST_WORD.slice(0, lastWordCount)}</em>
+          {isTypingSecondLine && <i className="hero-typewriter-cursor" />}
+        </span>
+      </span>
+    </h1>
+  );
+}
+
+function CampaignSubmissionCard({ campaign }) {
+  const statusLabels = {
+    MENUNGGU: 'Menunggu tinjauan',
+    AKTIF: 'Disetujui',
+    SELESAI: 'Selesai',
+    DITOLAK: 'Ditolak',
+  };
+  const statusDescriptions = {
+    MENUNGGU: 'Pengajuanmu sudah diterima dan sedang menunggu tinjauan Admin.',
+    AKTIF: 'Campaign disetujui dan sudah tampil untuk publik.',
+    SELESAI: 'Campaign ini sudah selesai.',
+    DITOLAK: 'Pengajuan ini tidak disetujui.',
+  };
+  const status = campaign.status;
+  const approved = status === 'AKTIF' || status === 'SELESAI';
+  const rejected = status === 'DITOLAK';
+  const campaignProgress = Number(campaign.target) > 0
+    ? Math.min(100, Math.max(0, Number(campaign.collected) / Number(campaign.target) * 100))
+    : 0;
+  const reviewStep = status === 'MENUNGGU'
+    ? 'current'
+    : rejected
+      ? 'rejected'
+      : approved
+        ? 'complete'
+        : 'upcoming';
+  const campaignStep = status === 'SELESAI'
+    ? 'complete'
+    : status === 'AKTIF'
+      ? 'current'
+      : rejected
+        ? 'skipped'
+        : 'upcoming';
+
+  return (
+    <article className="campaign-submission-card">
+      <div className="campaign-submission-top">
+        <span className="campaign-submission-id">PENGAJUAN #{campaign.id}</span>
+        <span className={`campaign-submission-status ${String(status).toLowerCase()}`}>
+          {statusLabels[status] || status || 'Status belum tersedia'}
+        </span>
+      </div>
+      <div className="campaign-submission-info">
+        <div>
+          <h2>{campaign.title}</h2>
+          <p>{campaign.description}</p>
+        </div>
+        <time dateTime={campaign.createdAt}>{formatDateTime(campaign.createdAt)}</time>
+      </div>
+      <ol className="campaign-submission-steps" aria-label="Tahapan campaign">
+        <li className="complete"><span>1</span><b>Diajukan</b></li>
+        <li className={reviewStep}><span>2</span><b>Review Admin</b></li>
+        <li className={campaignStep}>
+          <span>3</span>
+          <b>{status === 'SELESAI' ? 'Selesai' : 'Campaign berjalan'}</b>
+        </li>
+      </ol>
+      <div className="campaign-submission-bottom">
+        <p>{statusDescriptions[status] || `Status pengajuan: ${status || 'belum tersedia'}.`}</p>
+        <div className="campaign-submission-funding">
+          <span>Target <b>Rp {Number(campaign.target).toLocaleString('id-ID')}</b></span>
+          {approved && (
+            <span>Terkumpul <b>Rp {Number(campaign.collected).toLocaleString('id-ID')}</b></span>
+          )}
+        </div>
+        {approved && (
+          <div
+            className="campaign-submission-progress"
+            role="progressbar"
+            aria-label={`Progres dana ${campaign.title}`}
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow={Math.round(campaignProgress)}
+          >
+            <i style={{ width: `${campaignProgress}%` }} />
+          </div>
+        )}
+        {approved && <a className="campaign-submission-link" href={`/campaign/${campaign.id}`}>Lihat campaign <span aria-hidden="true">→</span></a>}
+      </div>
+    </article>
+  );
+}
+
 function AppContent({ showDialog }) {
   const [initialCampaigns] = useState(cachedCampaigns);
   const [campaigns, setCampaigns] = useState(initialCampaigns || []);
@@ -474,8 +603,15 @@ function AppContent({ showDialog }) {
   const [donorDonations, setDonorDonations] = useState([]);
   const [donorDonationsLoading, setDonorDonationsLoading] = useState(false);
   const [donorDonationsError, setDonorDonationsError] = useState('');
+  const [myCampaigns, setMyCampaigns] = useState([]);
+  const [myCampaignsLoading, setMyCampaignsLoading] = useState(
+    Boolean(token && window.location.pathname === '/pengajuan'),
+  );
+  const [myCampaignsError, setMyCampaignsError] = useState('');
   const [resumingDonationReference, setResumingDonationReference] = useState('');
   const [pendingCampaigns, setPendingCampaigns] = useState([]);
+  const [pendingCampaignsLoading, setPendingCampaignsLoading] = useState(() => Boolean(token && userRole === 'ADMIN'));
+  const [pendingCampaignsError, setPendingCampaignsError] = useState('');
   const [pendingCampaignPage, setPendingCampaignPage] = useState(1);
   const [pendingCampaignDetail, setPendingCampaignDetail] = useState(null);
   const [pendingCampaignDetailLoading, setPendingCampaignDetailLoading] = useState(false);
@@ -518,11 +654,19 @@ function AppContent({ showDialog }) {
   const isCreatePage = window.location.pathname === '/campaign/new';
   const isCampaignsPage = window.location.pathname === '/semua-campaign';
   const isDonasikuPage = window.location.pathname === '/donasiku';
+  const isMyCampaignsPage = window.location.pathname === '/pengajuan';
+  const isAdminDashboard = Boolean(token && userRole === 'ADMIN' && !isCampaignsPage && !isMyCampaignsPage);
   const completedCampaigns = campaigns.filter((campaign) => (
     campaign.status === 'SELESAI' ||
     (Number(campaign.target) > 0 && Number(campaign.collected) >= Number(campaign.target))
   ));
   const activeCampaigns = campaigns.filter((campaign) => !completedCampaigns.includes(campaign));
+  const totalCollected = campaigns.reduce((sum, campaign) => sum + Number(campaign.collected || 0), 0);
+  const totalPublishedTarget = campaigns.reduce((sum, campaign) => sum + Number(campaign.target || 0), 0);
+  const publishedTargetProgress = totalPublishedTarget > 0
+    ? Math.min(100, Math.max(0, totalCollected / totalPublishedTarget * 100))
+    : 0;
+  const totalManagedCampaigns = campaigns.length + pendingCampaigns.length;
   const normalizedCampaignSearch = campaignSearch.trim().toLocaleLowerCase('id-ID');
   const filteredCampaigns = normalizedCampaignSearch
     ? activeCampaigns.filter((campaign) => `${campaign.title} ${campaign.description || ''} ${campaign.id}`.toLocaleLowerCase('id-ID').includes(normalizedCampaignSearch))
@@ -549,7 +693,7 @@ function AppContent({ showDialog }) {
         ? 'online'
         : 'degraded';
 
-  async function gql(query, variables) {
+  async function gql(query, variables, signal) {
     const response = await fetch(`${GATEWAY}/graphql`, {
       method: 'POST',
       headers: {
@@ -557,6 +701,7 @@ function AppContent({ showDialog }) {
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify({ query, ...(variables ? { variables } : {}) }),
+      signal,
     });
     return response.json();
   }
@@ -666,6 +811,43 @@ function AppContent({ showDialog }) {
       if (!signal?.aborted) setDonorDonationsError('Tidak dapat terhubung untuk memuat riwayat donasi.');
     } finally {
       if (!signal?.aborted) setDonorDonationsLoading(false);
+    }
+  }
+
+  async function loadMyCampaigns(signal) {
+    if (!token) {
+      setMyCampaigns([]);
+      setMyCampaignsLoading(false);
+      return;
+    }
+    setMyCampaignsLoading(true);
+    setMyCampaignsError('');
+    try {
+      const result = await gql(`{
+        myCampaigns {
+          id
+          title
+          description
+          target
+          collected
+          status
+          createdAt
+        }
+      }`, undefined, signal);
+      if (signal?.aborted) return;
+      if (result.errors?.length) {
+        setMyCampaignsError(result.errors.map((error) => error.message).join(' '));
+        return;
+      }
+      if (!Array.isArray(result.data?.myCampaigns)) {
+        setMyCampaignsError('Daftar campaign belum dapat dimuat. Coba muat ulang halaman.');
+        return;
+      }
+      setMyCampaigns(result.data.myCampaigns);
+    } catch {
+      if (!signal?.aborted) setMyCampaignsError('Tidak dapat terhubung untuk memuat campaign yang kamu ajukan.');
+    } finally {
+      if (!signal?.aborted) setMyCampaignsLoading(false);
     }
   }
 
@@ -788,12 +970,22 @@ function AppContent({ showDialog }) {
   }
 
   async function loadPendingCampaigns() {
-    const result = await gql('{ pendingCampaigns { id title description target collected status submittedByName submittedByEmail createdAt media { id mediaType contentType } } }');
-    if (result.errors) {
-      showDialog({ title: 'Campaign tidak dapat dimuat', message: result.errors[0].message });
-      return;
+    setPendingCampaignsLoading(true);
+    setPendingCampaignsError('');
+    try {
+      const result = await gql('{ pendingCampaigns { id title target submittedByName createdAt } }');
+      if (result.errors?.length) {
+        const message = result.errors.map((error) => error.message).join(' ');
+        setPendingCampaignsError(message);
+        showDialog({ title: 'Campaign tidak dapat dimuat', message });
+        return;
+      }
+      setPendingCampaigns(result.data?.pendingCampaigns || []);
+    } catch {
+      setPendingCampaignsError('Tidak dapat memuat pengajuan campaign. Periksa koneksi lalu coba lagi.');
+    } finally {
+      setPendingCampaignsLoading(false);
     }
-    setPendingCampaigns(result.data?.pendingCampaigns || []);
   }
 
   async function loadPendingCampaignDetail() {
@@ -971,7 +1163,7 @@ function AppContent({ showDialog }) {
         kind: 'success',
         title: 'Campaign berhasil diajukan',
         message: 'Campaign menunggu persetujuan Admin sebelum ditampilkan untuk publik.',
-        onClose: () => window.location.assign('/'),
+        onClose: () => window.location.assign('/pengajuan'),
       });
     } catch {
       setCampaignError(campaignID
@@ -1282,6 +1474,7 @@ function AppContent({ showDialog }) {
         reconnectDelay = 1000;
         if (hasConnected) {
           loadCampaigns();
+          if (isMyCampaignsPage && token) loadMyCampaigns();
         }
         if (hasConnected && token && userRole === 'ADMIN') {
           loadPendingCampaigns().catch((error) => {
@@ -1304,6 +1497,9 @@ function AppContent({ showDialog }) {
         if (![...campaignEvents, ...donationEvents].includes(payload.event)) return;
 
         loadCampaigns();
+        if (campaignEvents.includes(payload.event) && isMyCampaignsPage && token) {
+          loadMyCampaigns();
+        }
         if (campaignEvents.includes(payload.event) && token && userRole === 'ADMIN') {
           loadPendingCampaigns().catch((error) => {
             console.error('Gagal memperbarui daftar campaign menunggu:', error);
@@ -1334,7 +1530,7 @@ function AppContent({ showDialog }) {
       window.clearTimeout(reconnectTimer);
       socket?.close();
     };
-  }, [adminCampaignId, detailCampaign?.id, donationCampaignId, isDetailPage, isDonasikuPage, isDonationPage, token, userRole]);
+  }, [adminCampaignId, detailCampaign?.id, donationCampaignId, isDetailPage, isDonasikuPage, isDonationPage, isMyCampaignsPage, token, userRole]);
 
   useEffect(() => {
     if (!isDetailPage || !detailCampaign) {
@@ -1407,10 +1603,24 @@ function AppContent({ showDialog }) {
   }, [isDonasikuPage, token, userRole]);
 
   useEffect(() => {
+    if (!isMyCampaignsPage || !token) {
+      setMyCampaigns([]);
+      setMyCampaignsLoading(false);
+      setMyCampaignsError('');
+      return undefined;
+    }
+    const controller = new AbortController();
+    loadMyCampaigns(controller.signal);
+    return () => controller.abort();
+  }, [isMyCampaignsPage, token]);
+
+  useEffect(() => {
     if (token && userRole === 'ADMIN') {
       loadPendingCampaigns();
     } else {
       setPendingCampaigns([]);
+      setPendingCampaignsLoading(false);
+      setPendingCampaignsError('');
     }
   }, [token, userRole]);
 
@@ -1423,7 +1633,7 @@ function AppContent({ showDialog }) {
     }
   }, [adminCampaignId, isAdminCampaignPage, token, userRole]);
 
-  if (!token && (isAuthPage || isDonationPage || isDonasikuPage || isCreatePage || isAdminCampaignPage)) {
+  if (!token && (isAuthPage || isDonationPage || isDonasikuPage || isMyCampaignsPage || isCreatePage || isAdminCampaignPage)) {
     return (
       <main className="auth-page">
         <section className="auth-layout">
@@ -1932,6 +2142,7 @@ function AppContent({ showDialog }) {
             <span>donasi<span className="brand-light">bersama</span></span>
           </a>
           <div className="header-account">
+            {userRole !== 'ADMIN' && <a className="donor-progress-nav" href="/pengajuan">Pengajuan saya</a>}
             <a className="donor-progress-nav" href="/semua-campaign">Jelajahi campaign</a>
             <AccountIdentity name={accountName} email={accountEmail} role={userRole} />
             <button className="logout-button" onClick={logout}>Keluar</button>
@@ -2046,6 +2257,79 @@ function AppContent({ showDialog }) {
                 </div>
               )}
             </>
+          )}
+        </section>
+        <footer><span className="footer-brand">donasi<span>bersama</span></span><span>Setiap kebaikan membawa perubahan. · © 2026</span></footer>
+      </main>
+    );
+  }
+
+  if (isMyCampaignsPage) {
+    const campaignStatusCounts = myCampaigns.reduce((counts, campaign) => {
+      counts[campaign.status] = (counts[campaign.status] || 0) + 1;
+      return counts;
+    }, {});
+    const statusCards = [
+      { status: 'MENUNGGU', label: 'Menunggu review' },
+      { status: 'AKTIF', label: 'Disetujui' },
+      { status: 'SELESAI', label: 'Selesai' },
+      { status: 'DITOLAK', label: 'Ditolak' },
+    ];
+
+    return (
+      <main className="dashboard campaign-submissions-page">
+        <header className="dashboard-header">
+          <a className="dashboard-brand" href="/" aria-label="Donasi Bersama">
+            <span className="brand-mark">d.</span>
+            <span>donasi<span className="brand-light">bersama</span></span>
+          </a>
+          <div className="header-account">
+            {userRole !== 'ADMIN' && <a className="create-campaign-link" href="/campaign/new">Ajukan campaign <span aria-hidden="true">+</span></a>}
+            <AccountIdentity name={accountName} email={accountEmail} role={userRole} />
+            <button className="logout-button" onClick={logout}>Keluar</button>
+          </div>
+        </header>
+
+        <section className="campaign-submissions-content">
+          <a className="back-link" href="/">← Kembali ke beranda</a>
+          <div className="campaign-submissions-heading">
+            <span className="section-kicker">PANTAU PERJALANAN CAMPAIGN</span>
+            <h1>Campaign yang kamu ajukan</h1>
+            <p>Lihat status pengajuan dan perkembangan campaign-mu di satu tempat.</p>
+          </div>
+
+          {myCampaigns.length > 0 && (
+            <div className="campaign-submission-stats">
+              {statusCards.map(({ status, label }) => (
+                <article key={status}>
+                  <span>{label}</span>
+                  <strong>{campaignStatusCounts[status] || 0}</strong>
+                </article>
+              ))}
+            </div>
+          )}
+
+          {myCampaignsError && (
+            <div className="campaign-submission-feedback" role="alert">
+              <span>{myCampaignsError}</span>
+              <button type="button" onClick={() => loadMyCampaigns()}>Coba lagi</button>
+            </div>
+          )}
+          {myCampaignsLoading && myCampaigns.length === 0 && (
+            <div className="campaign-submission-empty">Memuat daftar pengajuanmu...</div>
+          )}
+          {!myCampaignsLoading && !myCampaignsError && myCampaigns.length === 0 && (
+            <div className="campaign-submission-empty">
+              <span className="campaign-submission-empty-art" aria-hidden="true">✳</span>
+              <h2>Belum ada campaign yang diajukan</h2>
+              <p>Campaign yang kamu kirim akan muncul di sini beserta status tinjauannya.</p>
+              {userRole !== 'ADMIN' && <a className="create-campaign-link" href="/campaign/new">Ajukan campaign pertama <span aria-hidden="true">→</span></a>}
+            </div>
+          )}
+          {myCampaigns.length > 0 && (
+            <div className="campaign-submission-list">
+              {myCampaigns.map((campaign) => <CampaignSubmissionCard key={campaign.id} campaign={campaign} />)}
+            </div>
           )}
         </section>
         <footer><span className="footer-brand">donasi<span>bersama</span></span><span>Setiap kebaikan membawa perubahan. · © 2026</span></footer>
@@ -2329,6 +2613,7 @@ function AppContent({ showDialog }) {
           </a>
           <div className="header-account">
             <AccountIdentity name={accountName} email={accountEmail} role={userRole} />
+            {userRole !== 'ADMIN' && <a className="donor-progress-nav" href="/pengajuan">Pengajuan saya</a>}
             <button className="logout-button" onClick={logout}>Keluar</button>
           </div>
         </header>
@@ -2483,7 +2768,7 @@ function AppContent({ showDialog }) {
           <span>donasi<span className="brand-light">bersama</span></span>
         </a>
         <div className="header-account">
-          <div className="service-status">
+          {userRole === 'ADMIN' && <div className="service-status">
             <span className={`status ${gatewayStatus}`} role="status">
               <i />
               {gatewayStatus === 'checking'
@@ -2499,12 +2784,13 @@ function AppContent({ showDialog }) {
               {' · '}Campaign: {health.campaign ? `${health.campaign.healthy}/${health.campaign.total}` : 'Tidak diketahui'}
               {' · '}Notifikasi: {health.notification ? `${health.notification.healthy}/${health.notification.total}` : 'Tidak diketahui'}
             </small>
-          </div>
+          </div>}
           {token && <AccountIdentity name={accountName} email={accountEmail} role={userRole} />}
           {token && userRole === 'DONATUR' && <a className="donor-progress-nav" href="/donasiku">Donasiku</a>}
           {token ? (
             <>
-              <a className="create-campaign-link" href="/campaign/new">Ajukan campaign <span aria-hidden="true">+</span></a>
+              {userRole !== 'ADMIN' && <a className="donor-progress-nav" href="/pengajuan">Pengajuan saya</a>}
+              {userRole !== 'ADMIN' && <a className="create-campaign-link" href="/campaign/new">Ajukan campaign <span aria-hidden="true">+</span></a>}
               <button className="logout-button" onClick={logout}>Keluar</button>
             </>
           ) : (
@@ -2516,11 +2802,68 @@ function AppContent({ showDialog }) {
         </div>
       </header>
 
-      {!isCampaignsPage && <section className="dashboard-hero">
+      {isAdminDashboard && (
+        <section className="admin-overview" aria-labelledby="admin-overview-title">
+          <div className="admin-overview-heading">
+            <div>
+              <span className="section-kicker">AREA ADMIN</span>
+              <h1 id="admin-overview-title">Ringkasan platform</h1>
+              <p>Pantau campaign, tinjau pengajuan, dan lihat dana terkumpul.</p>
+            </div>
+            <div className="admin-overview-actions">
+              <a className="admin-review-shortcut" href="#admin">Tinjau pengajuan <span>{pendingCampaignsLoading && !pendingCampaigns.length ? '…' : pendingCampaigns.length}</span></a>
+              <a className="admin-public-link" href="/semua-campaign">Lihat campaign publik <span aria-hidden="true">→</span></a>
+            </div>
+          </div>
+          {campaignsError && (
+            <div className="admin-data-feedback error" role="alert">
+              <span>{campaignsError}</span>
+              <button type="button" onClick={() => { setCampaignsLoading(true); loadCampaigns(); }} disabled={campaignsLoading}>Coba lagi</button>
+            </div>
+          )}
+          <div className="admin-stat-grid">
+            <article className="admin-stat-card">
+              <span>Total campaign</span>
+              <strong>{campaignsLoading ? '—' : totalManagedCampaigns}</strong>
+              <small>{pendingCampaignsLoading && !pendingCampaigns.length ? 'Campaign publik; pengajuan sedang dimuat' : 'Aktif, selesai, dan menunggu review'}</small>
+            </article>
+            <article className="admin-stat-card needs-review">
+              <span>Perlu persetujuan</span>
+              <strong>{pendingCampaignsLoading && !pendingCampaigns.length ? '—' : pendingCampaigns.length}</strong>
+              <small>Pengajuan yang belum ditinjau</small>
+            </article>
+            <article className="admin-stat-card">
+              <span>Campaign aktif</span>
+              <strong>{campaignsLoading ? '—' : activeCampaigns.length}</strong>
+              <small>Sedang menerima dukungan</small>
+            </article>
+            <article className="admin-stat-card">
+              <span>Campaign selesai</span>
+              <strong>{campaignsLoading ? '—' : completedCampaigns.length}</strong>
+              <small>Target campaign telah tercapai</small>
+            </article>
+          </div>
+          <div className="admin-funds-summary">
+            <div>
+              <span className="section-kicker">DANA TERKUMPUL</span>
+              <strong>{campaignsLoading ? 'Memuat…' : `Rp ${totalCollected.toLocaleString('id-ID')}`}</strong>
+              <small>Dari Rp {totalPublishedTarget.toLocaleString('id-ID')} target campaign publik</small>
+            </div>
+            <div className="admin-funds-progress">
+              <div><span>Progres gabungan</span><b>{campaignsLoading ? '—' : `${publishedTargetProgress.toLocaleString('id-ID', { maximumFractionDigits: 0 })}%`}</b></div>
+              <div className="bar" role="progressbar" aria-label="Progres dana campaign publik" aria-valuenow={campaignsLoading ? 0 : Math.round(publishedTargetProgress)} aria-valuemin="0" aria-valuemax="100">
+                <i style={{ width: `${campaignsLoading ? 0 : publishedTargetProgress}%` }} />
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {!isCampaignsPage && !isAdminDashboard && <section className="dashboard-hero">
         <div className="hero-copy">
-          <span className="hero-kicker"><i /> MULAI DARI CERITA MEREKA</span>
-          <h1>Temukan cerita,<br />mulai dari <em>kepedulian.</em></h1>
-          <p>Jelajahi inisiatif komunitas dan kenali cerita di balik setiap campaign.</p>
+          <span className="hero-kicker"><i /> BERSAMA, KEBAIKAN BERTUMBUH</span>
+          <HeroHeading />
+          <p>Temukan campaign yang berarti dan dukung perubahan yang ingin kamu lihat.</p>
           <a className="hero-link" href="#campaigns">Jelajahi campaign <span aria-hidden="true">↓</span></a>
         </div>
         <div className="hero-art" aria-hidden="true">
@@ -2532,13 +2875,18 @@ function AppContent({ showDialog }) {
         </div>
       </section>}
 
-      <div className="dashboard-content">
+      {!isAdminDashboard && <div className="dashboard-content">
         <section className="campaign-section" id="campaigns">
           <div className="section-heading">
             <div>
               {isCampaignsPage && <a className="back-link campaigns-back-link" href="/">← Kembali ke beranda</a>}
               <span className="section-kicker">{isCampaignsPage ? 'JELAJAHI SEMUA' : 'CERITA YANG MENGGERAKKAN'}</span>
-              <h2>{isCampaignsPage ? 'Semua campaign' : 'Temukan campaign'}</h2>
+              <h2>{isCampaignsPage ? 'Temukan campaign untuk didukung' : 'Campaign pilihan'}</h2>
+              <p className="campaign-heading-description">
+                {isCampaignsPage
+                  ? 'Pilih cerita yang dekat di hati dan lihat bagaimana dukunganmu bisa berarti.'
+                  : 'Cerita komunitas yang menunggu dukungan baik darimu.'}
+              </p>
             </div>
             {!isCampaignsPage && activeCampaigns.length > HOME_CAMPAIGNS_COUNT && (
               <a className="campaign-see-all" href="/semua-campaign">Lihat semua <span aria-hidden="true">→</span></a>
@@ -2643,15 +2991,22 @@ function AppContent({ showDialog }) {
           )}
         </section>
 
-      </div>
+      </div>}
 
       {token && userRole === 'ADMIN' && !isCampaignsPage && (
         <section className="create approval-section" id="admin">
           <div className="section-heading">
             <div><span className="section-kicker">AREA ADMIN</span><h2>Persetujuan campaign</h2></div>
-            <span className="section-count">{pendingCampaigns.length} menunggu</span>
+            <span className="section-count">{pendingCampaignsLoading && !pendingCampaigns.length ? 'Memuat…' : `${pendingCampaigns.length} menunggu`}</span>
           </div>
           <div className="pending-list">
+            {pendingCampaignsLoading && !pendingCampaigns.length && <div className="admin-data-feedback" role="status">Memuat pengajuan campaign…</div>}
+            {pendingCampaignsError && (
+              <div className="admin-data-feedback error" role="alert">
+                <span>{pendingCampaignsError}</span>
+                <button type="button" onClick={loadPendingCampaigns}>Coba lagi</button>
+              </div>
+            )}
             {visiblePendingCampaigns.map((campaign) => (
               <article className="pending-row" key={campaign.id}>
                 <div className="pending-row-info">
@@ -2725,7 +3080,7 @@ function AppContent({ showDialog }) {
                 </details>
               </article>
             ))}
-            {!pendingCampaigns.length && <div className="empty-state"><span>✓</span><h3>Semua sudah ditinjau</h3><p>Tidak ada campaign yang menunggu persetujuan.</p></div>}
+            {!pendingCampaignsLoading && !pendingCampaignsError && !pendingCampaigns.length && <div className="empty-state"><span>✓</span><h3>Semua sudah ditinjau</h3><p>Tidak ada campaign yang menunggu persetujuan.</p></div>}
           </div>
           {pendingCampaignPageCount > 1 && (
             <nav className="pending-pagination" aria-label="Halaman persetujuan campaign">

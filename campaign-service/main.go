@@ -406,6 +406,34 @@ func buildSchema() graphql.Schema {
 			}
 			return c, err
 		}},
+		"myCampaigns": &graphql.Field{Type: graphql.NewList(campaignType), Resolve: func(p graphql.ResolveParams) (interface{}, error) {
+			user, authenticated := currentUser(p)
+			if !authenticated {
+				return nil, errors.New("autentikasi diperlukan")
+			}
+			rows, err := db.Query(p.Context, `
+				SELECT id,title,description,target,collected,status,created_at::text
+				FROM campaigns
+				WHERE owner_id=$1
+				ORDER BY created_at DESC,id DESC
+			`, user.ID)
+			if err != nil {
+				return nil, err
+			}
+			defer rows.Close()
+			out := []Campaign{}
+			for rows.Next() {
+				var campaign Campaign
+				if err := rows.Scan(&campaign.ID, &campaign.Title, &campaign.Description, &campaign.Target, &campaign.Collected, &campaign.Status, &campaign.CreatedAt); err != nil {
+					return nil, err
+				}
+				out = append(out, campaign)
+			}
+			if err := rows.Err(); err != nil {
+				return nil, err
+			}
+			return out, nil
+		}},
 		"pendingCampaigns": &graphql.Field{Type: graphql.NewList(campaignType), Resolve: func(p graphql.ResolveParams) (interface{}, error) {
 			if _, err := requireRole(p, "ADMIN"); err != nil {
 				return nil, err

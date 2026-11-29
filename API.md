@@ -181,6 +181,24 @@ query {
 
 Mengembalikan `null` jika campaign tidak ditemukan atau belum aktif.
 
+### Query: campaign yang saya ajukan (pengguna login)
+
+```graphql
+query {
+  myCampaigns {
+    id
+    title
+    description
+    target
+    collected
+    status
+    createdAt
+  }
+}
+```
+
+Wajib menyertakan JWT pengguna. Hanya campaign milik pengguna yang sedang login yang dikembalikan, termasuk status `MENUNGGU`, `AKTIF`, `SELESAI`, atau `DITOLAK`.
+
 Detail campaign juga menyediakan `questions`, `fundUpdates`, `donors`, `donorCount`, dan `canManage`. Daftar donatur tidak membuka nama maupun kontak; setiap entri ditampilkan sebagai “Donatur”.
 
 ```graphql
@@ -314,7 +332,7 @@ Wajib JWT role `ADMIN`. Campaign berubah dari `MENUNGGU` menjadi `AKTIF`.
 - GraphQL mengembalikan HTTP `200` untuk hasil eksekusi yang dapat berisi properti `errors`; client tetap harus memeriksa `errors`.
 - Body request dibatasi maksimal 1 MiB.
 - Pemeriksaan kompleksitas dasar menolak query dengan lebih dari 12 pembuka selection set.
-- Query `campaigns` dan `campaign` bersifat publik; `pendingCampaigns` dan mutation memiliki pemeriksaan autentikasi/role sesuai aturan di atas.
+- Query `campaigns` dan `campaign` bersifat publik; `myCampaigns` mewajibkan autentikasi dan hanya mengembalikan campaign milik pengguna tersebut. `pendingCampaigns` dan mutation memiliki pemeriksaan autentikasi/role sesuai aturan di atas.
 - Tabel pertanyaan dan update penggunaan dana disiapkan otomatis secara idempoten saat Campaign Service mulai. SQL yang sama tersedia di `db/migrations/004_campaign_engagement.sql`.
 
 ## 6. Pengajuan campaign dengan media
