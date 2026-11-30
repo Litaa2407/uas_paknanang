@@ -276,6 +276,14 @@ func parseAllowedOrigins(raw string) map[string]struct{} {
 	return origins
 }
 
+func gatewayRootHandler(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"service": "Crowdfunding API Gateway", "group": "Kelompok E"})
+}
+
 func main() {
 	mtlsEnabled := strings.EqualFold(os.Getenv("MTLS_ENABLED"), "true")
 	transport, err := newUpstreamTransport(mtlsEnabled)
@@ -349,9 +357,7 @@ func main() {
 	mux.Handle("/donations/", campaignProxy)
 	mux.Handle("/webhook/", campaignProxy)
 	mux.Handle("/ws/", notificationProxy)
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"service": "Crowdfunding API Gateway", "group": "Kelompok E"})
-	})
+	mux.HandleFunc("/", gatewayRootHandler)
 
 	port := strings.TrimSpace(os.Getenv("PORT"))
 	if port == "" {

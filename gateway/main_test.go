@@ -59,3 +59,22 @@ func TestRegistrySkipsUnhealthyTargets(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayRootHandlerOnlyServesExactRoot(t *testing.T) {
+	tests := []struct {
+		path       string
+		wantStatus int
+	}{
+		{path: "/", wantStatus: http.StatusOK},
+		{path: "/unknown", wantStatus: http.StatusNotFound},
+	}
+
+	for _, test := range tests {
+		request := httptest.NewRequest(http.MethodGet, test.path, nil)
+		response := httptest.NewRecorder()
+		gatewayRootHandler(response, request)
+		if response.Code != test.wantStatus {
+			t.Errorf("path %q status = %d, want %d", test.path, response.Code, test.wantStatus)
+		}
+	}
+}

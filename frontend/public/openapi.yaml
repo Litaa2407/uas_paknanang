@@ -8,6 +8,7 @@ info:
     sebagai contoh request karena schema GraphQL adalah kontrak utamanya.
 
     Autentikasi pengguna memakai `Authorization: Bearer <JWT>`. Token berlaku 12 jam.
+    Gunakan `GET /auth/me` untuk membaca role dan profil terbaru dari database.
     Error HTTP umumnya mengembalikan pesan sebagai `text/plain`. WebSocket notifikasi
     tersedia pada `GET /ws/donasi` dan tidak dapat dicoba melalui OpenAPI.
 servers:
@@ -104,6 +105,31 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Ambil profil dan role terbaru
+      operationId: getCurrentUser
+      description: Backend memvalidasi JWT dan membaca user terkini dari database. User yang dihapus ditolak; error database menghasilkan 503.
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Profil dan role terkini
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, name, email, role]
+                properties:
+                  id: { type: integer, format: int64 }
+                  name: { type: string }
+                  email: { type: string, format: email }
+                  role: { type: string, enum: [DONATUR, PENGELOLA, ADMIN] }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /graphql:
     post:
       tags: [GraphQL]
@@ -235,7 +261,7 @@ paths:
       tags: [Campaign]
       summary: Catat penggunaan dana
       operationId: createFundUpdate
-      description: Pemilik dengan role PENGELOLA atau ADMIN; campaign harus aktif. Maksimum request 6 MiB.
+      description: Pemilik dengan role PENGELOLA atau ADMIN; campaign harus AKTIF atau SELESAI. Maksimum request 6 MiB.
       security:
         - bearerAuth: []
       parameters:
@@ -294,7 +320,7 @@ paths:
       tags: [Donation]
       summary: Buat pembayaran Midtrans Snap
       operationId: createDonation
-      description: Hanya DONATUR; nominal minimum Rp 1.000 dan tidak boleh melampaui sisa target.
+      description: Hanya DONATUR; nominal minimum Rp 1.000 dan tidak boleh melampaui target dikurangi collected dan semua donasi PENDING. Checkout berlaku 24 jam.
       security:
         - bearerAuth: []
       requestBody:
@@ -352,7 +378,7 @@ paths:
       tags: [Donation]
       summary: Daftar checkout pending milik sendiri
       operationId: getPendingDonations
-      description: Maksimal lima transaksi pending untuk campaign yang ditentukan.
+      description: Semua transaksi PENDING pemilik untuk campaign yang ditentukan, tanpa filter umur; transaksi tetap memesan target sampai provider memastikan status akhirnya. redirect_url dapat tidak disertakan jika tautan checkout belum tersedia.
       security:
         - bearerAuth: []
       parameters:
@@ -386,7 +412,7 @@ paths:
       tags: [Donation]
       summary: Periksa status pembayaran
       operationId: getDonationStatus
-      description: Hanya pemilik transaksi dengan role DONATUR.
+      description: Hanya pemilik transaksi dengan role DONATUR. Settlement untuk transaksi tercatat tetap diterima pada campaign SELESAI; status campaign tidak dibuka kembali.
       security:
         - bearerAuth: []
       parameters:
@@ -440,7 +466,7 @@ paths:
       tags: [Donation]
       summary: Catat donasi simulasi
       operationId: simulateDonation
-      description: Untuk pengujian; hanya DONATUR. Campaign harus aktif dan nominal minimal Rp 1.000.
+      description: Hanya untuk pengujian; endpoint membalas 404 kecuali ENABLE_DONATION_SIMULATION=true. Campaign harus AKTIF, nominal minimal Rp 1.000, maksimum mengikuti batas server, dan tidak boleh melampaui sisa target setelah semua donasi PENDING dikurangi.
       security:
         - bearerAuth: []
       requestBody:
@@ -488,16 +514,21 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
         "502":
           $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /webhook/payment:
     post:
       tags: [Webhook]
       summary: Webhook pembayaran simulasi
       operationId: simulatedPaymentWebhook
       description: |
-        Endpoint simulasi internal. Header `X-Signature` adalah HMAC-SHA256 hex
-        dari raw request body menggunakan `PAYMENT_WEBHOOK_SECRET`.
+        Endpoint simulasi internal. Hanya menerima campaign AKTIF dan tidak menerapkan
+        batas target donasi baru. Header `X-Signature` adalah HMAC-SHA256 hex dari raw
+        request body menggunakan `PAYMENT_WEBHOOK_SECRET`.
       parameters:
         - name: X-Signature
           in: header
@@ -741,7 +772,10 @@ components:
       properties:
         reference: { type: string }
         amount: { type: integer, format: int64 }
-        redirect_url: { type: string, format: uri }
+        redirect_url:
+          type: string
+          format: uri
+          description: Opsional; tidak tersedia jika link checkout belum tersimpan atau tidak valid.
     DonorDonationProgress:
       type: object
       properties:

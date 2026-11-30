@@ -258,8 +258,8 @@ func createCampaignFundUpdate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "hanya pengelola campaign atau Admin yang dapat mencatat penggunaan dana", http.StatusForbidden)
 		return
 	}
-	if status != "AKTIF" {
-		http.Error(w, "update penggunaan dana hanya dapat ditambahkan pada campaign aktif", http.StatusConflict)
+	if status != "AKTIF" && status != "SELESAI" {
+		http.Error(w, "update penggunaan dana hanya dapat ditambahkan pada campaign aktif atau selesai", http.StatusConflict)
 		return
 	}
 
@@ -349,18 +349,22 @@ func serveCampaignFundEvidence(w http.ResponseWriter, r *http.Request) {
 }
 
 func campaignCanBeManaged(ctx context.Context, campaignID int64, user User) (bool, error) {
-	if user.Role == "ADMIN" {
-		return true, nil
-	}
-	if user.Role != "PENGELOLA" {
-		return false, nil
-	}
 	var ownerID sql.NullInt64
-	err := db.QueryRow(ctx, "SELECT owner_id FROM campaigns WHERE id=$1 AND status='AKTIF'", campaignID).Scan(&ownerID)
+	var status string
+	err := db.QueryRow(ctx, "SELECT owner_id,status FROM campaigns WHERE id=$1", campaignID).Scan(&ownerID, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
-	return ownerID.Valid && ownerID.Int64 == user.ID, err
+	if err != nil {
+		return false, err
+	}
+	if status != "AKTIF" && status != "SELESAI" {
+		return false, nil
+	}
+	if user.Role == "ADMIN" {
+		return true, nil
+	}
+	return user.Role == "PENGELOLA" && ownerID.Valid && ownerID.Int64 == user.ID, nil
 }
 
 func campaignCanBeAnswered(ctx context.Context, campaignID int64, user User) (bool, error) {

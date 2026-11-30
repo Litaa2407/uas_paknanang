@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"mime/multipart"
@@ -138,10 +139,14 @@ func main() {
 	}
 
 	var workerWG sync.WaitGroup
-	workerWG.Add(1)
+	workerWG.Add(2)
 	go func() {
 		defer workerWG.Done()
 		runOutboxPublisher(ctx, db, os.Getenv("RABBITMQ_URL"))
+	}()
+	go func() {
+		defer workerWG.Done()
+		runMidtransReconciliation(ctx)
 	}()
 
 	schema := buildSchema()
@@ -150,6 +155,7 @@ func main() {
 	mux.HandleFunc("POST /oauth/token", oauthToken)
 	mux.HandleFunc("POST /auth/register", register)
 	mux.HandleFunc("POST /auth/login", login)
+	mux.Handle("GET /auth/me", authMiddleware(http.HandlerFunc(currentUserHandler)))
 	mux.Handle("POST /campaigns", authMiddleware(http.HandlerFunc(createCampaignWithMedia)))
 	mux.Handle("POST /campaigns/{campaignID}/media", authMiddleware(http.HandlerFunc(uploadCampaignMedia)))
 	mux.Handle("POST /campaigns/{campaignID}/fund-updates", authMiddleware(http.HandlerFunc(createCampaignFundUpdate)))
@@ -498,7 +504,7 @@ func buildSchema() graphql.Schema {
 			if err != nil {
 				return nil, err
 			}
-			if err := addOutboxEvent(p.Context, tx, "campaign.created", map[string]interface{}{"event": "CAMPAIGN_CREATED", "campaign": c}); err != nil {
+			if err := addOutboxEvent(p.Context, tx, "campaign.created", campaignEventPayload("CAMPAIGN_CREATED", c.ID)); err != nil {
 				return nil, err
 			}
 			if err := tx.Commit(p.Context); err != nil {
@@ -526,7 +532,7 @@ func buildSchema() graphql.Schema {
 			if err != nil {
 				return nil, err
 			}
-			if err := addOutboxEvent(p.Context, tx, "campaign.approved", map[string]interface{}{"event": "CAMPAIGN_APPROVED", "campaign": c}); err != nil {
+			if err := addOutboxEvent(p.Context, tx, "campaign.approved", campaignEventPayload("CAMPAIGN_APPROVED", c.ID)); err != nil {
 				return nil, err
 			}
 			if err := tx.Commit(p.Context); err != nil {
@@ -768,10 +774,7 @@ func createCampaignWithMedia(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := addOutboxEvent(r.Context(), tx, "campaign.created", map[string]interface{}{
-		"event":    "CAMPAIGN_CREATED",
-		"campaign": campaign,
-	}); err != nil {
+	if err := addOutboxEvent(r.Context(), tx, "campaign.created", campaignEventPayload("CAMPAIGN_CREATED", campaign.ID)); err != nil {
 		http.Error(w, "gagal membuat event campaign", http.StatusInternalServerError)
 		return
 	}
@@ -972,7 +975,7 @@ func serveCampaignMedia(w http.ResponseWriter, r *http.Request) {
 		"SELECT c.status,c.owner_id,m.content_type,m.file_data FROM campaigns c JOIN campaign_media m ON m.campaign_id=c.id WHERE c.id=$1 AND m.id=$2",
 		campaignID, mediaID,
 	).Scan(&status, &ownerID, &contentType, &data)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, pgx.ErrNoRows) {
 		http.NotFound(w, r)
 		return
 	}
@@ -1126,13 +1129,32 @@ func authMiddleware(next http.Handler) http.Handler {
 			if err == nil && token.Valid {
 				id, parseErr := strconv.ParseInt(str(claims["sub"]), 10, 64)
 				if parseErr == nil && id > 0 {
-					u := User{ID: id, Name: str(claims["name"]), Email: str(claims["email"]), Role: str(claims["role"])}
-					r = r.WithContext(context.WithValue(r.Context(), userKey, u))
+					var user User
+					if queryErr := db.QueryRow(r.Context(),
+						"SELECT id,name,email,role FROM users WHERE id=$1",
+						id,
+					).Scan(&user.ID, &user.Name, &user.Email, &user.Role); queryErr != nil {
+						if !errors.Is(queryErr, pgx.ErrNoRows) {
+							http.Error(w, "layanan autentikasi sementara tidak tersedia", http.StatusServiceUnavailable)
+							return
+						}
+					} else {
+						r = r.WithContext(context.WithValue(r.Context(), userKey, user))
+					}
 				}
 			}
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func currentUserHandler(w http.ResponseWriter, r *http.Request) {
+	user, ok := r.Context().Value(userKey).(User)
+	if !ok {
+		http.Error(w, "autentikasi diperlukan", http.StatusUnauthorized)
+		return
+	}
+	writeJSON(w, http.StatusOK, user)
 }
 
 func oauthToken(w http.ResponseWriter, r *http.Request) {
@@ -1323,12 +1345,7 @@ func paymentWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if shouldEmitNewDonation(payload.Status) {
-		if err := addOutboxEvent(r.Context(), tx, "donation.created", map[string]interface{}{
-			"event":       "NEW_DONATION",
-			"campaign_id": payload.CampaignID,
-			"donor_name":  payload.DonorName,
-			"amount":      payload.Amount,
-		}); err != nil {
+		if err := addOutboxEvent(r.Context(), tx, "donation.created", donationEventPayload("NEW_DONATION", payload.CampaignID, payload.Amount)); err != nil {
 			http.Error(w, "gagal membuat event transaksi", http.StatusInternalServerError)
 			return
 		}
@@ -1371,6 +1388,10 @@ func serverTLSConfig() (*tls.Config, error) {
 }
 
 func simulateDonation(w http.ResponseWriter, r *http.Request) {
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_DONATION_SIMULATION")), "true") {
+		http.NotFound(w, r)
+		return
+	}
 	u, ok := r.Context().Value(userKey).(User)
 	if !ok {
 		http.Error(w, "autentikasi diperlukan", http.StatusUnauthorized)
@@ -1395,7 +1416,7 @@ func simulateDonation(w http.ResponseWriter, r *http.Request) {
 	in.DonorName = strings.TrimSpace(in.DonorName)
 	in.DonorEmail = strings.TrimSpace(in.DonorEmail)
 	in.DonorPhone = strings.TrimSpace(in.DonorPhone)
-	if in.CampaignID <= 0 || in.Amount < 1000 || len(in.DonorName) < 2 || len(in.DonorName) > 100 ||
+	if in.CampaignID <= 0 || in.Amount < 1000 || in.Amount > maxDonationAmount || len(in.DonorName) < 2 || len(in.DonorName) > 100 ||
 		!validDonorEmail(in.DonorEmail) || !validDonorPhone(in.DonorPhone) {
 		http.Error(w, "data donasi tidak valid. Periksa nama, email, nomor telepon, dan nominal minimal Rp 1.000", http.StatusBadRequest)
 		return
@@ -1415,17 +1436,31 @@ func simulateDonation(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 
-	var campaignID int64
+	var campaignID, target, collected int64
 	err = tx.QueryRow(r.Context(),
-		"SELECT id FROM campaigns WHERE id=$1 AND status='AKTIF' FOR UPDATE",
+		"SELECT id,target,collected FROM campaigns WHERE id=$1 AND status='AKTIF' FOR UPDATE",
 		in.CampaignID,
-	).Scan(&campaignID)
-	if err == sql.ErrNoRows {
+	).Scan(&campaignID, &target, &collected)
+	if errors.Is(err, pgx.ErrNoRows) {
 		http.Error(w, "campaign tidak ditemukan atau tidak aktif", http.StatusNotFound)
 		return
 	}
 	if err != nil {
 		http.Error(w, "gagal memeriksa campaign", http.StatusInternalServerError)
+		return
+	}
+	var pendingAmount int64
+	if err := tx.QueryRow(r.Context(), `
+		SELECT COALESCE(SUM(amount),0)
+		FROM donations
+		WHERE campaign_id=$1 AND status='PENDING'
+	`, campaignID).Scan(&pendingAmount); err != nil {
+		http.Error(w, "gagal memeriksa donasi tertunda", http.StatusInternalServerError)
+		return
+	}
+	remainingAmount := availableDonationAmount(target, collected, pendingAmount)
+	if in.Amount > remainingAmount {
+		http.Error(w, fmt.Sprintf("Nominal donasi melebihi sisa kebutuhan campaign sebesar Rp %s.", formatRupiah(remainingAmount)), http.StatusBadRequest)
 		return
 	}
 
@@ -1447,12 +1482,7 @@ func simulateDonation(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "gagal memperbarui progres campaign", http.StatusInternalServerError)
 		return
 	}
-	if err := addOutboxEvent(r.Context(), tx, "donation.created", map[string]interface{}{
-		"event":       "SIMULATED_DONATION",
-		"campaign_id": campaignID,
-		"donor_name":  "Donatur",
-		"amount":      in.Amount,
-	}); err != nil {
+	if err := addOutboxEvent(r.Context(), tx, "donation.created", donationEventPayload("SIMULATED_DONATION", campaignID, in.Amount)); err != nil {
 		http.Error(w, "gagal membuat event donasi", http.StatusInternalServerError)
 		return
 	}

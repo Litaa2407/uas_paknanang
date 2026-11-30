@@ -29,6 +29,8 @@ docker compose up --build
 5. Buka frontend `http://localhost:5173`. Nginx meneruskan request API ke Gateway, jadi browser tidak perlu mengakses alamat internal service.
 6. Health Gateway tersedia di `http://localhost:8000/health` dan registry di `http://localhost:8000/registry`.
 
+Compose menjalankan dua Campaign Service dan dua Notification Service. Setiap Notification Service memiliki queue RabbitMQ sementara sendiri, sehingga semua instance menerima event dan Gateway dapat membagi koneksi WebSocket ke instance yang sehat. Sertifikat development mencantumkan hostname kedua instance Notification Service; jika menambah hostname baru, perbarui SAN sertifikat sebelum mengaktifkan mTLS.
+
 Secara default, aplikasi memakai PostgreSQL lokal dari Docker Compose. Agar data tersimpan di Neon, salin connection string PostgreSQL Neon ke `.env` sebagai `DATABASE_URL` (gunakan `sslmode=require`), lalu buat ulang service:
 
 ```powershell
@@ -38,6 +40,41 @@ docker compose up -d --build --force-recreate campaign-service campaign-service-
 `.env.example` mencantumkan format URL tanpa kredensial. Jangan kirim atau commit connection string yang berisi password. Jika tabel di Neon belum tersedia, jalankan `db/init.sql` sekali melalui SQL Editor Neon; skrip memakai `IF NOT EXISTS` dan tidak menghapus data.
 
 Untuk menguji pembayaran, buat akun Midtrans Sandbox dan isi `MIDTRANS_SERVER_KEY` pada `.env` dengan Server Key Sandbox. Key hanya digunakan Campaign Service; jangan commit atau bagikan key. Aktifkan izin **Cancel transaction: Write** agar pembatalan checkout dapat diteruskan ke Midtrans. Checkout akan mengarahkan donatur ke Snap Sandbox dan tidak memotong uang sungguhan. Jika checkout ditinggalkan saat belum selesai, pemilik donasi dapat melanjutkan atau membatalkannya dari detail campaign atau halaman donasi. Detail endpoint ada di [API.md](./API.md).
+
+Campaign Service menetapkan masa berlaku checkout 24 jam dan merekonsiliasi pembayaran tertunda yang sudah melewati masa berlaku beserta jeda aman 15 menit. Seluruh pembayaran `PENDING` tetap memesan sisa target sampai provider mengonfirmasi status akhir. Settlement yang sudah dibuat sebelum campaign selesai tetap dicatat; campaign selesai tidak dibuka kembali. Donasi baru dibatasi oleh sisa target setelah dana terkumpul dan semua pembayaran tertunda diperhitungkan.
+
+Jika respons pembuatan checkout dari provider tidak dapat dipastikan atau tautan provider tidak valid, transaksi tetap `PENDING` untuk menjaga reservasi target; periksa status/provider sebelum mencoba ulang. Error jaringan, autentikasi, atau 5xx tidak cukup untuk menyatakan pembayaran gagal.
+
+Endpoint donasi simulasi `/donations/simulate` mati secara default. Aktifkan hanya untuk pengujian lokal dengan `ENABLE_DONATION_SIMULATION=true` di `.env`, lalu kembalikan ke `false` setelah pengujian. Endpoint simulasi tetap dibatasi sisa target dan batas nominal server.
+
+### Migrasi database dan queue lama
+
+Untuk database yang sudah ada, jalankan migrasi aditif [`db/migrations/006_midtrans_reconciliation.sql`](./db/migrations/006_midtrans_reconciliation.sql) sebelum deploy (Campaign Service juga memastikan kolom dan index saat startup). Migrasi tidak menghapus atau mereset data.
+
+Setelah deploy queue per-instance, periksa queue lama dan queue sementara:
+
+```powershell
+docker compose exec rabbitmq rabbitmqctl list_queues name durable auto_delete consumers messages
+```
+
+Pastikan queue sementara Notification Service baru memiliki consumer. Jika queue lama `notification.events` masih ada, tinjau pesan yang tersisa lalu hapus secara manual hanya setelah memastikan seluruh instance baru aktif:
+
+```powershell
+docker compose exec rabbitmq rabbitmqctl delete_queue notification.events
+```
+
+Penghapusan queue menghilangkan pesan yang masih berada di queue tersebut; event bisnis dan sumber kebenaran tetap tersimpan di PostgreSQL. Jangan hapus otomatis dari startup aplikasi.
+
+Periksa event outbox lama yang belum dipublikasikan sebelum deploy:
+
+```sql
+SELECT id, event_type, payload, created_at
+FROM outbox_events
+WHERE published_at IS NULL
+ORDER BY id;
+```
+
+Payload baru untuk campaign hanya memuat `event` dan `campaign_id`; payload donasi menggunakan nama generik `Donatur`. Jangan menghapus data outbox lama secara otomatis. Tinjau payload lama dengan akses database yang sesuai dan ikuti kebijakan retensi data.
 
 ## Deploy ke Railway
 
@@ -72,7 +109,7 @@ Buat variabel rahasia bersama (shared variables) `JWT_SECRET` dan `OAUTH_CLIENT_
 |---|---|
 | `campaign-service` | `PORT=8443`, `MTLS_ENABLED=false`, `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `JWT_SECRET=${{shared.JWT_SECRET}}`, `PAYMENT_WEBHOOK_SECRET=<secret acak minimal 32 karakter>`, `OAUTH_CLIENT_ID=crowdfunding-gateway`, `OAUTH_CLIENT_SECRET=${{shared.OAUTH_CLIENT_SECRET}}`, `FRONTEND_URL=https://${{frontend.RAILWAY_PUBLIC_DOMAIN}}`, `RABBITMQ_URL=amqp://${{shared.RABBITMQ_USER}}:${{shared.RABBITMQ_PASSWORD}}@${{rabbitmq.RAILWAY_PRIVATE_DOMAIN}}:5672/`, `MIDTRANS_SERVER_KEY=<Server Key Sandbox milikmu>` |
 | `notification-service` | `PORT=8443`, `MTLS_ENABLED=false`, `JWT_SECRET=${{shared.JWT_SECRET}}`, `OAUTH_CLIENT_ID=crowdfunding-gateway`, `RABBITMQ_URL` sama seperti di atas, `CORS_ALLOWED_ORIGINS=https://${{frontend.RAILWAY_PUBLIC_DOMAIN}}` |
-| `gateway` | `PORT=8000`, `MTLS_ENABLED=false`, `OAUTH_CLIENT_ID=crowdfunding-gateway`, `OAUTH_CLIENT_SECRET=${{shared.OAUTH_CLIENT_SECRET}}`, `CAMPAIGN_SERVICES=http://${{campaign-service.RAILWAY_PRIVATE_DOMAIN}}:8443`, `NOTIFICATION_SERVICE=http://${{notification-service.RAILWAY_PRIVATE_DOMAIN}}:8443`, `CORS_ALLOWED_ORIGINS=https://${{frontend.RAILWAY_PUBLIC_DOMAIN}}` |
+| `gateway` | `PORT=8000`, `MTLS_ENABLED=false`, `OAUTH_CLIENT_ID=crowdfunding-gateway`, `OAUTH_CLIENT_SECRET=${{shared.OAUTH_CLIENT_SECRET}}`, `CAMPAIGN_SERVICES=http://${{campaign-service.RAILWAY_PRIVATE_DOMAIN}}:8443`, `NOTIFICATION_SERVICE=http://${{notification-service.RAILWAY_PRIVATE_DOMAIN}}:8443` (pisahkan beberapa URL dengan koma untuk replika), `CORS_ALLOWED_ORIGINS=https://${{frontend.RAILWAY_PUBLIC_DOMAIN}}` |
 | `frontend` | `GATEWAY_HOST=${{gateway.RAILWAY_PRIVATE_DOMAIN}}:8000`; Railway menyediakan `PORT` untuk HTTP service |
 | `rabbitmq` | `RABBITMQ_DEFAULT_USER=${{shared.RABBITMQ_USER}}`, `RABBITMQ_DEFAULT_PASS=${{shared.RABBITMQ_PASSWORD}}` |
 
@@ -145,7 +182,7 @@ mutation { approveCampaign(id: 1) { id title status } }
 - Berkas campaign aktif atau selesai dilayani melalui Gateway; file upload dibatasi berdasarkan jumlah, tipe, dan ukuran.
 - API dan WebSocket frontend menggunakan origin frontend yang sama saat dijalankan dengan Docker Compose.
 
-Webhook dan donasi masih berupa simulasi; belum terhubung ke payment gateway sungguhan. Sertifikat yang dibuat oleh script hanya untuk development lokal.
+Pembayaran Midtrans terhubung ke Snap Sandbox; jangan gunakan konfigurasi Sandbox untuk menerima pembayaran uang sungguhan. Endpoint `/webhook/payment` dan `/donations/simulate` adalah jalur simulasi terpisah, dan donasi simulasi nonaktif secara default. Sertifikat yang dibuat oleh script hanya untuk development lokal.
 
 ## Catatan pengembangan
 Kontrak lengkap endpoint, validasi, serta bentuk response tersedia di [API.md](./API.md). Untuk produksi, gunakan manajemen secret, sertifikat/CA tepercaya, AMQPS, rate limiting, audit log, validasi webhook sesuai dokumentasi payment gateway, dan analisis kompleksitas GraphQL.
