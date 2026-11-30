@@ -25,7 +25,6 @@ const (
 	serviceTokenAudience = "crowdfunding-services"
 	serviceTokenScope    = "service:proxy"
 	eventExchange        = "crowdfunding.events"
-	eventQueue           = "notification.events"
 )
 
 const (
@@ -160,7 +159,7 @@ func (h *Hub) broadcast(message []byte) {
 		select {
 		case c.send <- copyOfMessage:
 		default:
-			// Client yang terlalu lambat dikeluarkan agar tidak menahan consumer MQ.
+			log.Printf("notification WebSocket: mengeluarkan client dengan buffer penuh")
 			delete(h.clients, c)
 			close(c.send)
 			_ = c.connection.Close()
@@ -234,6 +233,7 @@ func (c *client) writePump() {
 
 func consumeEvents(ctx context.Context, rabbitURL string) {
 	backoff := time.Second
+	hadConnection := false
 	for ctx.Err() == nil {
 		connection, err := amqp.DialConfig(rabbitURL, amqp.Config{Heartbeat: 10 * time.Second, Locale: "en_US", Dial: amqp.DefaultDial(5 * time.Second)})
 		if err != nil {
@@ -251,7 +251,7 @@ func consumeEvents(ctx context.Context, rabbitURL string) {
 		}
 		var queue amqp.Queue
 		if err == nil {
-			queue, err = channel.QueueDeclare(eventQueue, true, false, false, false, nil)
+			queue, err = channel.QueueDeclare("", false, true, true, false, nil)
 		}
 		if err == nil {
 			err = channel.QueueBind(queue.Name, "#", eventExchange, false, nil)
@@ -276,7 +276,12 @@ func consumeEvents(ctx context.Context, rabbitURL string) {
 			continue
 		}
 
-		log.Printf("notification MQ: consumer aktif pada queue %s", eventQueue)
+		if hadConnection {
+			log.Printf("notification MQ: koneksi pulih; menutup WebSocket agar client sinkron ulang")
+			hub.closeAll()
+		}
+		hadConnection = true
+		log.Printf("notification MQ: consumer aktif pada queue %s", queue.Name)
 		backoff = time.Second
 		for {
 			select {

@@ -3,13 +3,9 @@ CREATE TABLE IF NOT EXISTS users (
   name VARCHAR(100) NOT NULL,
   email VARCHAR(150) UNIQUE NOT NULL,
   password_hash TEXT NOT NULL,
-  google_sub TEXT,
   role VARCHAR(20) NOT NULL CHECK (role IN ('DONATUR','PENGELOLA','ADMIN')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-
-CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub_unique
-  ON users (google_sub) WHERE google_sub IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS campaigns (
   id BIGSERIAL PRIMARY KEY,
@@ -33,12 +29,14 @@ CREATE TABLE IF NOT EXISTS donations (
   amount BIGINT NOT NULL CHECK (amount > 0),
   payment_reference VARCHAR(120) UNIQUE NOT NULL,
   status VARCHAR(20) NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','SETTLEMENT','FAILED')),
+  midtrans_last_checked_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE donations ADD COLUMN IF NOT EXISTS donor_user_id BIGINT REFERENCES users(id);
 ALTER TABLE donations ADD COLUMN IF NOT EXISTS donor_email VARCHAR(150);
 ALTER TABLE donations ADD COLUMN IF NOT EXISTS donor_phone VARCHAR(30);
 ALTER TABLE donations ADD COLUMN IF NOT EXISTS payment_url TEXT;
+ALTER TABLE donations ADD COLUMN IF NOT EXISTS midtrans_last_checked_at TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS campaign_media (
   id BIGSERIAL PRIMARY KEY,
   campaign_id BIGINT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
@@ -63,3 +61,4 @@ CREATE INDEX IF NOT EXISTS idx_campaigns_status ON campaigns(status);
 CREATE INDEX IF NOT EXISTS idx_donations_created ON donations(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_campaign_media_campaign ON campaign_media(campaign_id, id);
 CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox_events(id) WHERE published_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_donations_reconcile_pending ON donations(created_at,id) WHERE status='PENDING';

@@ -37,11 +37,8 @@ services:
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:?Set PAYMENT_WEBHOOK_SECRET in .env}
       MIDTRANS_SERVER_KEY: ${MIDTRANS_SERVER_KEY:-}
+      ENABLE_DONATION_SIMULATION: ${ENABLE_DONATION_SIMULATION:-false}
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
-      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
-      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
-      GOOGLE_REDIRECT_URL: ${GOOGLE_REDIRECT_URL:-http://localhost:5173/auth/google/callback}
-      GOOGLE_COOKIE_SECURE: ${GOOGLE_COOKIE_SECURE:-false}
       OAUTH_CLIENT_ID: ${OAUTH_CLIENT_ID:?Set OAUTH_CLIENT_ID in .env}
       OAUTH_CLIENT_SECRET: ${OAUTH_CLIENT_SECRET:?Set OAUTH_CLIENT_SECRET in .env}
       RABBITMQ_URL: amqp://${RABBITMQ_USER:?Set RABBITMQ_USER in .env}:${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}@rabbitmq:5672/
@@ -112,13 +109,41 @@ services:
       start_period: 10s
     networks: [crowdfunding]
 
+  notification-service-2:
+    build: ./notification-service
+    restart: unless-stopped
+    environment:
+      PORT: "8443"
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      OAUTH_CLIENT_ID: ${OAUTH_CLIENT_ID:?Set OAUTH_CLIENT_ID in .env}
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:?Set RABBITMQ_USER in .env}:${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}@rabbitmq:5672/
+      MTLS_ENABLED: "true"
+      TLS_CA_FILE: /certs/ca.crt
+      TLS_CERT_FILE: /certs/notification.crt
+      TLS_KEY_FILE: /certs/notification.key
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173}
+    volumes:
+      - ./certs/ca.crt:/certs/ca.crt:ro
+      - ./certs/notification.crt:/certs/notification.crt:ro
+      - ./certs/notification.key:/certs/notification.key:ro
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-check-certificate -q -O /dev/null https://127.0.0.1:8443/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+    networks: [crowdfunding]
+
   gateway:
     build: ./gateway
     restart: unless-stopped
     environment:
       PORT: "8000"
       CAMPAIGN_SERVICES: https://campaign-service:8443,https://campaign-service-2:8443
-      NOTIFICATION_SERVICE: https://notification-service:8443
+      NOTIFICATION_SERVICE: https://notification-service:8443,https://notification-service-2:8443
       OAUTH_CLIENT_ID: ${OAUTH_CLIENT_ID:?Set OAUTH_CLIENT_ID in .env}
       OAUTH_CLIENT_SECRET: ${OAUTH_CLIENT_SECRET:?Set OAUTH_CLIENT_SECRET in .env}
       MTLS_ENABLED: "true"
@@ -138,6 +163,8 @@ services:
       campaign-service-2:
         condition: service_healthy
       notification-service:
+        condition: service_healthy
+      notification-service-2:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8000/health || exit 1"]

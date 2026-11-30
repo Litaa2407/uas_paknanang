@@ -16,6 +16,7 @@ Semua request browser diarahkan melalui API Gateway. Campaign Service dan Notifi
 | GET | `/registry` | Tidak | Status health service backend |
 | POST | `/auth/register` | Tidak | Registrasi akun DONATUR |
 | POST | `/auth/login` | Tidak | Login dan penerbitan JWT pengguna |
+| GET | `/auth/me` | Wajib | Mengambil role dan profil terbaru dari database |
 | POST | `/graphql` | Bergantung operasi | Query/mutation campaign |
 | POST | `/campaigns` | Wajib | Mengajukan campaign dengan foto dan video (multipart legacy) |
 | POST | `/campaigns/{campaignID}/media` | Wajib | Menambahkan foto/video ke campaign yang masih menunggu persetujuan |
@@ -127,6 +128,23 @@ Response sukses memiliki bentuk yang sama dengan registrasi. JWT pengguna berlak
 
 Status error umum: `400 Bad Request` untuk JSON tidak valid dan `401 Unauthorized` untuk kredensial yang salah.
 
+### `GET /auth/me`
+
+Wajib JWT pengguna. Backend memvalidasi token lalu membaca `id`, `name`, `email`, dan `role` terbaru dari database; klaim role lama pada JWT tidak menjadi sumber otorisasi. User yang sudah dihapus ditolak, sedangkan kegagalan database mengembalikan `503 Service Unavailable`.
+
+Response `200 OK`:
+
+```json
+{
+  "id": 1,
+  "name": "Donatur Uji",
+  "email": "donatur@example.com",
+  "role": "DONATUR"
+}
+```
+
+Frontend memanggil endpoint ini saat token berubah, tab kembali aktif, dan saat fokus kembali ke aplikasi.
+
 Untuk operasi GraphQL yang membutuhkan autentikasi, kirim:
 
 ```http
@@ -181,24 +199,6 @@ query {
 
 Mengembalikan `null` jika campaign tidak ditemukan atau belum aktif.
 
-### Query: campaign yang saya ajukan (pengguna login)
-
-```graphql
-query {
-  myCampaigns {
-    id
-    title
-    description
-    target
-    collected
-    status
-    createdAt
-  }
-}
-```
-
-Wajib menyertakan JWT pengguna. Hanya campaign milik pengguna yang sedang login yang dikembalikan, termasuk status `MENUNGGU`, `AKTIF`, `SELESAI`, atau `DITOLAK`.
-
 Detail campaign juga menyediakan `questions`, `fundUpdates`, `donors`, `donorCount`, dan `canManage`. Daftar donatur tidak membuka nama maupun kontak; setiap entri ditampilkan sebagai “Donatur”.
 
 ```graphql
@@ -244,7 +244,7 @@ Setiap pertanyaan hanya dapat dijawab satu kali.
 
 ### Mencatat penggunaan dana (PENGELOLA pemilik campaign atau ADMIN)
 
-Kirim `multipart/form-data` ke `POST /campaigns/{campaignID}/fund-updates` dengan JWT pengguna. Field `amount` berupa bilangan positif; `purpose` berisi 3–120 karakter dan `description` 5–2.000 karakter. Field `evidence` opsional berupa satu foto JPG, PNG, atau WebP, maksimal 5 MiB. Total request maksimal 6 MiB. Nominal update tidak boleh melebihi dana terkumpul yang belum dilaporkan penggunaannya. Update hanya dapat ditambahkan ke campaign aktif.
+Kirim `multipart/form-data` ke `POST /campaigns/{campaignID}/fund-updates` dengan JWT pengguna. Field `amount` berupa bilangan positif; `purpose` berisi 3–120 karakter dan `description` 5–2.000 karakter. Field `evidence` opsional berupa satu foto JPG, PNG, atau WebP, maksimal 5 MiB. Total request maksimal 6 MiB. Nominal update tidak boleh melebihi dana terkumpul yang belum dilaporkan penggunaannya. Update dapat ditambahkan pada campaign berstatus `AKTIF` atau `SELESAI`. Pemilik dengan role `PENGELOLA` atau `ADMIN` dapat membuat update sesuai batas sisa dana yang belum dilaporkan.
 
 ### Query: campaign menunggu persetujuan (ADMIN)
 
@@ -332,7 +332,7 @@ Wajib JWT role `ADMIN`. Campaign berubah dari `MENUNGGU` menjadi `AKTIF`.
 - GraphQL mengembalikan HTTP `200` untuk hasil eksekusi yang dapat berisi properti `errors`; client tetap harus memeriksa `errors`.
 - Body request dibatasi maksimal 1 MiB.
 - Pemeriksaan kompleksitas dasar menolak query dengan lebih dari 12 pembuka selection set.
-- Query `campaigns` dan `campaign` bersifat publik; `myCampaigns` mewajibkan autentikasi dan hanya mengembalikan campaign milik pengguna tersebut. `pendingCampaigns` dan mutation memiliki pemeriksaan autentikasi/role sesuai aturan di atas.
+- Query `campaigns` dan `campaign` bersifat publik; `pendingCampaigns` dan mutation memiliki pemeriksaan autentikasi/role sesuai aturan di atas.
 - Tabel pertanyaan dan update penggunaan dana disiapkan otomatis secara idempoten saat Campaign Service mulai. SQL yang sama tersedia di `db/migrations/004_campaign_engagement.sql`.
 
 ## 6. Pengajuan campaign dengan media
@@ -380,7 +380,7 @@ Request memakai JWT dan format yang sama dengan endpoint simulasi:
 }
 ```
 
-Nominal minimum Rp 1.000; campaign harus berstatus `AKTIF`. Transaksi dicatat sebagai `PENDING` sebelum request ke Midtrans. Response `201 Created` berisi referensi dan `redirect_url` Snap Sandbox. Frontend mengarahkan donatur ke halaman pembayaran Midtrans; Snap menyediakan metode pembayaran yang aktif pada akun merchant, termasuk QRIS dan Virtual Account.
+Nominal minimum Rp 1.000; campaign harus berstatus `AKTIF`. Nominal tidak boleh melampaui `target - collected - seluruh donasi PENDING`, dengan batas maksimum server. Transaksi dicatat sebagai `PENDING` sebelum request ke Midtrans. Masa berlaku halaman Snap dan pembayaran disetel 24 jam. Response `201 Created` berisi referensi dan `redirect_url` Snap Sandbox. Frontend mengarahkan donatur ke halaman pembayaran Midtrans; Snap menyediakan metode pembayaran yang aktif pada akun merchant, termasuk QRIS dan Virtual Account.
 
 ```json
 {
@@ -392,11 +392,11 @@ Nominal minimum Rp 1.000; campaign harus berstatus `AKTIF`. Transaksi dicatat se
 
 ### `GET /donations/{reference}/status`
 
-Hanya pemilik transaksi yang terautentikasi sebagai `DONATUR` yang dapat memeriksa status. Campaign Service mengambil status terbaru dari Midtrans Sandbox dan memvalidasi order serta nominal sebelum memperbarui database. Progres campaign bertambah satu kali saja setelah pembayaran terkonfirmasi. Browser tidak dapat menetapkan status transaksi sendiri.
+Hanya pemilik transaksi yang terautentikasi sebagai `DONATUR` yang dapat memeriksa status. Campaign Service mengambil status terbaru dari Midtrans Sandbox dan memvalidasi order serta nominal sebelum memperbarui database. Settlement untuk transaksi yang sudah tercatat diterima meskipun campaign sudah `SELESAI`; status campaign tetap selesai. Campaign `MENUNGGU` atau `DITOLAK` tetap menolak settlement. Progres campaign bertambah satu kali saja setelah pembayaran terkonfirmasi. Browser tidak dapat menetapkan status transaksi sendiri.
 
 ### `GET /donations/pending?campaign_id={id}`
 
-Mengembalikan maksimal lima checkout berstatus `PENDING` milik donatur yang sedang login untuk campaign tersebut. Endpoint tidak mengembalikan transaksi pengguna lain. Frontend menampilkan tombol **Lanjutkan pembayaran** yang membuka kembali Snap checkout menggunakan tautan transaksi yang sama. Tautan disimpan hanya di backend dan hanya dikembalikan ke pemilik pembayaran.
+Mengembalikan seluruh checkout berstatus `PENDING` milik donatur yang sedang login untuk campaign tersebut; tidak ada batas umur atau batas jumlah yang menyembunyikan reservasi. Endpoint tidak mengembalikan transaksi pengguna lain. Jika provider belum memberi tautan checkout yang valid, item tetap ditampilkan tanpa `redirect_url`. Tautan yang tersedia hanya dikembalikan ke pemilik pembayaran. Rekonsiliasi berkala memeriksa transaksi yang melewati 24 jam beserta jeda aman 15 menit; error jaringan atau provider tidak mengubah status menjadi `FAILED`.
 
 ### `GET /donations/mine`
 
@@ -420,7 +420,7 @@ Jangan gunakan Server Key Sandbox untuk pembayaran uang sungguhan. Integrasi ini
 
 ### `POST /donations/simulate`
 
-Hanya akun `DONATUR` yang dapat mencatat dukungan simulasi. Kirim JWT pengguna:
+Hanya akun `DONATUR` yang dapat mencatat dukungan simulasi. Endpoint ini mengembalikan `404` kecuali `ENABLE_DONATION_SIMULATION=true`. Aktifkan hanya untuk pengujian; default adalah `false`. Kirim JWT pengguna:
 
 ```http
 Authorization: Bearer <JWT_ACCESS_TOKEN>
@@ -439,7 +439,7 @@ Request:
 }
 ```
 
-Campaign harus berstatus `AKTIF`; nominal minimum Rp 1.000. Ketika dana terkumpul mencapai target, status campaign berubah menjadi `SELESAI` dan campaign tidak menerima donasi baru. Nama, email, dan nomor telepon divalidasi dan disimpan bersama catatan donasi, tetapi tidak disebarkan pada event publik. Response `200 OK` berisi `{"status":"simulated","reference":"SIM-..."}`. Progres campaign dan event `SIMULATED_DONATION` dicatat secara transaksional.
+Campaign harus berstatus `AKTIF`; nominal minimum Rp 1.000 dan maksimum mengikuti batas server. Nominal tidak boleh melebihi target setelah dana terkumpul dan seluruh donasi `PENDING` dikurangkan. Pengecekan sisa target dan penyimpanan berlangsung dalam satu transaksi dengan lock campaign, sehingga request paralel tidak dapat melewati target. Ketika dana terkumpul mencapai target, status campaign berubah menjadi `SELESAI` dan campaign tidak menerima donasi baru. Nama, email, dan nomor telepon divalidasi dan disimpan bersama catatan donasi, tetapi tidak disebarkan pada event publik. Response `200 OK` berisi `{"status":"simulated","reference":"SIM-..."}`. Progres campaign dan event `SIMULATED_DONATION` dicatat secara transaksional.
 
 ## 8. Webhook simulasi
 
@@ -480,7 +480,7 @@ Response sukses `202 Accepted`:
 
 Status error umum: `400 Bad Request` untuk payload/signature tidak valid, `401 Unauthorized` untuk HMAC tidak valid, `404 Not Found` jika campaign tidak ditemukan, dan `409 Conflict` untuk reference duplikat, data yang melanggar constraint, atau campaign yang belum aktif/ sudah selesai.
 
-Endpoint ini hanya untuk simulasi pengujian internal; pembayaran Midtrans memakai `POST /webhook/midtrans`.
+Endpoint ini hanya untuk simulasi pengujian internal. Campaign harus berstatus `AKTIF`; aturan batas target donasi baru tidak diterapkan ke webhook simulasi. Pembayaran Midtrans memakai `POST /webhook/midtrans`.
 
 ## 9. WebSocket notifikasi
 
@@ -500,20 +500,13 @@ socket.onmessage = (message) => {
 
 Origin browser harus tercantum di `CORS_ALLOWED_ORIGINS`. Gateway melakukan upgrade WebSocket dan meneruskan koneksi ke Notification Service. Gateway menambahkan token service internal dan menggunakan mTLS pada koneksi upstream.
 
-Contoh pesan campaign dibuat:
+Event hanya mengirim metadata minimal; client mengambil data detail melalui API yang menerapkan otorisasi. Contoh campaign dibuat:
 
 ```json
 {
   "event_id": 10,
   "event": "CAMPAIGN_CREATED",
-  "campaign": {
-    "id": 10,
-    "title": "Bantuan Banjir",
-    "description": "Bantuan untuk warga terdampak",
-    "target": 25000000,
-    "collected": 0,
-    "status": "MENUNGGU"
-  }
+  "campaign_id": 10
 }
 ```
 
@@ -524,7 +517,7 @@ Contoh pesan donasi:
   "event_id": 11,
   "event": "NEW_DONATION",
   "campaign_id": 1,
-  "donor_name": "Anonim",
+  "donor_name": "Donatur",
   "amount": 50000
 }
 ```
@@ -543,20 +536,33 @@ Donasi simulasi yang dikirim dari frontend menggunakan `SIMULATED_DONATION` dan 
 
 WebSocket hanya mengirim notifikasi aktivitas kepada client yang sedang tersambung. Event history tersimpan pada tabel outbox untuk status publish, bukan sebagai API riwayat notifikasi.
 
-Frontend membuka koneksi WebSocket saat halaman dimuat, mencoba tersambung kembali otomatis jika koneksi terputus, dan memuat ulang data campaign saat menerima `CAMPAIGN_CREATED`, `CAMPAIGN_APPROVED`, `NEW_DONATION`, atau `SIMULATED_DONATION`. Contoh event persetujuan:
+Frontend membuka koneksi WebSocket saat halaman dimuat, mencoba tersambung kembali otomatis jika koneksi terputus, serta sinkron ulang pada setiap koneksi, saat tab kembali terlihat, dan saat perangkat kembali online. Sinkronisasi mencakup campaign, daftar campaign menunggu untuk ADMIN, engagement detail, riwayat donatur, pembayaran tertunda, dan status checkout yang sedang dibuka. Event dideduplikasi terbatas berdasarkan `event_id`, tetapi event duplikat tetap memicu sinkronisasi; event history tidak direplay server-side.
+
+Setiap Notification Service membuat queue non-durable, exclusive, auto-delete dengan nama dinamis pada exchange `crowdfunding.events`. Untuk beberapa instance, daftarkan semua URL internal dalam `NOTIFICATION_SERVICE`, dipisahkan koma. Pastikan hostname setiap URL tercantum di SAN sertifikat server mTLS. Skrip development mencantumkan `notification-service` dan `notification-service-2`.
+
+Setelah deploy pertama dengan queue per-instance, queue lama `notification.events` tidak dipakai dan tidak dihapus otomatis. Periksa dan hapus manual hanya setelah seluruh consumer baru sehat:
+
+```powershell
+docker compose exec rabbitmq rabbitmqctl list_queues name durable auto_delete exclusive consumers messages
+docker compose exec rabbitmq rabbitmqctl delete_queue notification.events
+```
+
+Penghapusan queue menghapus pesan yang belum dikonsumsi dari queue lama. Database tetap menjadi sumber kebenaran; client menyinkron ulang dari API. Periksa payload outbox lama yang belum dipublikasikan tanpa menghapusnya:
+
+```sql
+SELECT id, event_type, payload, created_at
+FROM outbox_events
+WHERE published_at IS NULL
+ORDER BY id;
+```
+
+Payload baru CAMPAIGN_CREATED dan CAMPAIGN_APPROVED hanya berisi `event` dan `campaign_id`. Contoh event persetujuan:
 
 ```json
 {
   "event_id": 13,
   "event": "CAMPAIGN_APPROVED",
-  "campaign": {
-    "id": 10,
-    "title": "Bantuan Banjir",
-    "description": "Bantuan untuk warga terdampak",
-    "target": 25000000,
-    "collected": 0,
-    "status": "AKTIF"
-  }
+  "campaign_id": 10
 }
 ```
 
@@ -599,7 +605,7 @@ Campaign Service menyimpan perubahan data dan event outbox dalam transaksi Postg
 | Campaign disetujui | `campaign.approved` | `CAMPAIGN_APPROVED` |
 | Donasi dicatat | `donation.created` | `NEW_DONATION` |
 
-Notification Service membuat queue durable `notification.events`, binding `#`, mengonsumsi pesan dengan manual acknowledgement, lalu broadcast payload JSON ke WebSocket. Pesan membawa `event_id` untuk membantu deteksi duplikasi. Pola pengiriman adalah at-least-once, bukan exactly-once.
+Setiap Notification Service membuat queue sementara unik, binding `#`, mengonsumsi pesan dengan manual acknowledgement, lalu broadcast payload JSON ke WebSocket. Jika koneksi RabbitMQ pulih, service menutup socket aktif agar client reconnect dan menyinkron ulang. Pesan membawa `event_id` untuk membantu deteksi duplikasi. Pola pengiriman adalah at-least-once, bukan exactly-once.
 
 ## 12. Status code
 

@@ -16,7 +16,6 @@ import (
 
 const (
 	eventExchange            = "crowdfunding.events"
-	eventQueue               = "notification.events"
 	outboxWorkerLockID int64 = 84202611
 )
 
@@ -54,6 +53,22 @@ func addOutboxEvent(ctx context.Context, tx pgx.Tx, eventType string, payload ma
 	}
 	_, err = tx.Exec(ctx, "INSERT INTO outbox_events(event_type,payload) VALUES($1,$2::jsonb)", eventType, string(body))
 	return err
+}
+
+func campaignEventPayload(event string, campaignID int64) map[string]interface{} {
+	return map[string]interface{}{
+		"event":       event,
+		"campaign_id": campaignID,
+	}
+}
+
+func donationEventPayload(event string, campaignID, amount int64) map[string]interface{} {
+	return map[string]interface{}{
+		"event":       event,
+		"campaign_id": campaignID,
+		"donor_name":  "Donatur",
+		"amount":      amount,
+	}
 }
 
 func runOutboxPublisher(ctx context.Context, pool *pgxpool.Pool, rabbitURL string) {
@@ -162,17 +177,6 @@ func (p *rabbitPublisher) ensureConnectedLocked() error {
 		return err
 	}
 	if err := channel.ExchangeDeclare(eventExchange, "topic", true, false, false, false, nil); err != nil {
-		_ = channel.Close()
-		_ = conn.Close()
-		return err
-	}
-	queue, err := channel.QueueDeclare(eventQueue, true, false, false, false, nil)
-	if err != nil {
-		_ = channel.Close()
-		_ = conn.Close()
-		return err
-	}
-	if err := channel.QueueBind(queue.Name, "#", eventExchange, false, nil); err != nil {
 		_ = channel.Close()
 		_ = conn.Close()
 		return err

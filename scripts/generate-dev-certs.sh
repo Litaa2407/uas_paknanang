@@ -29,7 +29,7 @@ keyUsage=digitalSignature,keyEncipherment
 extendedKeyUsage=serverAuth
 EXT
 cat > "$CERT_DIR/notification.ext" <<'EXT'
-subjectAltName=DNS:notification-service,DNS:localhost,IP:127.0.0.1
+subjectAltName=DNS:notification-service,DNS:notification-service-2,DNS:localhost,IP:127.0.0.1
 keyUsage=digitalSignature,keyEncipherment
 extendedKeyUsage=serverAuth
 EXT

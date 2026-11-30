@@ -6,84 +6,14 @@ import (
 	"crypto/sha512"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
-
-func TestGoogleLoginRedirect(t *testing.T) {
-	t.Setenv("GOOGLE_CLIENT_ID", "test-google-client-id")
-	t.Setenv("GOOGLE_CLIENT_SECRET", "test-google-client-secret")
-	t.Setenv("GOOGLE_REDIRECT_URL", "http://localhost:5173/auth/google/callback")
-	t.Setenv("GOOGLE_COOKIE_SECURE", "false")
-
-	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodGet, "/auth/google", nil)
-	googleLogin(recorder, request)
-
-	if recorder.Code != http.StatusFound {
-		t.Fatalf("googleLogin status = %d, want %d", recorder.Code, http.StatusFound)
-	}
-	location, err := url.Parse(recorder.Header().Get("Location"))
-	if err != nil {
-		t.Fatalf("invalid Google redirect URL: %v", err)
-	}
-	if location.Host != "accounts.google.com" {
-		t.Fatalf("redirect host = %q, want accounts.google.com", location.Host)
-	}
-	if location.Query().Get("client_id") != "test-google-client-id" || location.Query().Get("response_type") != "code" {
-		t.Fatal("Google authorization request is missing required parameters")
-	}
-	if location.Query().Get("state") == "" {
-		t.Fatal("Google authorization request must include state")
-	}
-	cookies := recorder.Result().Cookies()
-	if len(cookies) == 0 || cookies[0].Name != "google_oauth_state" || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteLaxMode {
-		t.Fatal("Google OAuth state cookie is missing required security attributes")
-	}
-}
-
-func TestGraphQLGetRejectsMutation(t *testing.T) {
-	handler := graphQLHandler(buildSchema())
-	request := httptest.NewRequest(http.MethodGet, "/graphql?query=mutation%20%7B%20createCampaign%20%7D", nil)
-	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("GET mutation status = %d, want %d", recorder.Code, http.StatusMethodNotAllowed)
-	}
-}
-
-func TestGraphQLGetSupportsQuery(t *testing.T) {
-	handler := graphQLHandler(buildSchema())
-	request := httptest.NewRequest(http.MethodGet, "/graphql?query=%7B__typename%7D", nil)
-	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("GET query status = %d, want %d", recorder.Code, http.StatusOK)
-	}
-	if !strings.Contains(recorder.Body.String(), "Query") {
-		t.Fatalf("GET query response does not contain GraphQL root type: %s", recorder.Body.String())
-	}
-}
-
-func TestMyCampaignsRequiresAuthentication(t *testing.T) {
-	handler := graphQLHandler(buildSchema())
-	request := httptest.NewRequest(http.MethodPost, "/graphql", strings.NewReader(`{"query":"{ myCampaigns { id status } }"}`))
-	request.Header.Set("Content-Type", "application/json")
-	recorder := httptest.NewRecorder()
-
-	handler.ServeHTTP(recorder, request)
-
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("myCampaigns status = %d, want GraphQL response status %d", recorder.Code, http.StatusOK)
-	}
-	if !strings.Contains(recorder.Body.String(), "autentikasi diperlukan") {
-		t.Fatalf("unauthenticated myCampaigns query was not rejected: %s", recorder.Body.String())
-	}
-}
 
 func TestMapMidtransStatus(t *testing.T) {
 	tests := []struct {
@@ -150,6 +80,90 @@ func TestAvailableDonationAmount(t *testing.T) {
 	}
 }
 
+func TestMidtransExpiryOptions(t *testing.T) {
+	now := time.Date(2026, time.January, 2, 1, 4, 5, 0, time.UTC)
+	expiry := midtransExpiryOptions(now)
+	if got, want := expiry["start_time"], "2026-01-02 08:04:05 +0700"; got != want {
+		t.Fatalf("expiry start_time = %v, want %v", got, want)
+	}
+	if got, want := expiry["duration"], 24; got != want {
+		t.Fatalf("expiry duration = %v, want %v", got, want)
+	}
+	if got, want := midtransPageExpiryOptions()["duration"], 24; got != want {
+		t.Fatalf("page_expiry duration = %v, want %v", got, want)
+	}
+}
+
+func TestMidtransStatusReadsProviderStatusCodeFromBody(t *testing.T) {
+	tests := []struct {
+		name         string
+		status       int
+		body         string
+		wantNotFound bool
+	}{
+		{name: "not found in successful HTTP response", status: http.StatusOK, body: `{"status_code":"404"}`, wantNotFound: true},
+		{name: "not found in error HTTP response", status: http.StatusNotFound, body: `{"status_code":"404"}`, wantNotFound: true},
+		{name: "provider server error", status: http.StatusServiceUnavailable, body: `{"status_code":"500"}`},
+		{name: "transaction exists", status: http.StatusOK, body: `{"status_code":"200","order_id":"DON-1","gross_amount":"1000.00","transaction_status":"pending"}`},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(test.status)
+				_, _ = w.Write([]byte(test.body))
+			}))
+			defer server.Close()
+
+			status, err := getMidtransStatusFrom(context.Background(), "test-server-key", server.URL)
+			if got := isMidtransTransactionNotFound(err); got != test.wantNotFound {
+				t.Fatalf("isMidtransTransactionNotFound() = %v, want %v (status=%+v, err=%v)", got, test.wantNotFound, status, err)
+			}
+		})
+	}
+}
+
+func TestOutboxEventPayloadsDoNotExposeCampaignOrDonorDetails(t *testing.T) {
+	campaignPayload := campaignEventPayload("CAMPAIGN_CREATED", 17)
+	if len(campaignPayload) != 2 || campaignPayload["event"] != "CAMPAIGN_CREATED" || campaignPayload["campaign_id"] != int64(17) {
+		t.Fatalf("campaign event payload contains unexpected fields: %#v", campaignPayload)
+	}
+
+	donationPayload := donationEventPayload("NEW_DONATION", 17, 2000)
+	if donationPayload["donor_name"] != "Donatur" {
+		t.Fatalf("donation event donor_name = %#v, want generic name", donationPayload["donor_name"])
+	}
+	encoded, err := json.Marshal(donationPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, privateValue := range []string{"donor_email", "donor_phone", "Alice", "alice@example.com"} {
+		if strings.Contains(string(encoded), privateValue) {
+			t.Fatalf("donation event payload leaks %q: %s", privateValue, encoded)
+		}
+	}
+}
+
+func TestPendingDonationWithoutCheckoutURLRemainsVisible(t *testing.T) {
+	encoded, err := json.Marshal(pendingCampaignDonation{
+		Reference: "DON-1",
+		Amount:    2500,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response map[string]interface{}
+	if err := json.Unmarshal(encoded, &response); err != nil {
+		t.Fatal(err)
+	}
+	if response["reference"] != "DON-1" || response["amount"] != float64(2500) {
+		t.Fatalf("pending donation response = %#v, want reference and amount", response)
+	}
+	if _, exists := response["redirect_url"]; exists {
+		t.Fatalf("pending donation without checkout URL must omit redirect_url: %#v", response)
+	}
+}
+
 func TestCampaignAcceptsDonationOnlyWhenActive(t *testing.T) {
 	for _, status := range []string{"MENUNGGU", "SELESAI", "DITOLAK"} {
 		if campaignAcceptsDonation(status) {
@@ -158,6 +172,19 @@ func TestCampaignAcceptsDonationOnlyWhenActive(t *testing.T) {
 	}
 	if !campaignAcceptsDonation("AKTIF") {
 		t.Fatal(`campaignAcceptsDonation("AKTIF") = false, want true`)
+	}
+}
+
+func TestCampaignAcceptsSettlementWhenActiveOrCompleted(t *testing.T) {
+	for _, status := range []string{"AKTIF", "SELESAI"} {
+		if !campaignAcceptsSettlement(status) {
+			t.Errorf("campaignAcceptsSettlement(%q) = false, want true", status)
+		}
+	}
+	for _, status := range []string{"MENUNGGU", "DITOLAK"} {
+		if campaignAcceptsSettlement(status) {
+			t.Errorf("campaignAcceptsSettlement(%q) = true, want false", status)
+		}
 	}
 }
 
@@ -354,6 +381,7 @@ func TestCreateCampaignFundUpdateRequiresManagerRole(t *testing.T) {
 }
 
 func TestSimulateDonationRequiresDonorRole(t *testing.T) {
+	t.Setenv("ENABLE_DONATION_SIMULATION", "true")
 	tests := []struct {
 		name       string
 		user       interface{}
@@ -380,8 +408,35 @@ func TestSimulateDonationRequiresDonorRole(t *testing.T) {
 	}
 }
 
+func TestSimulateDonationIsDisabledByDefault(t *testing.T) {
+	t.Setenv("ENABLE_DONATION_SIMULATION", "")
+	request := httptest.NewRequest(http.MethodPost, "/donations/simulate", strings.NewReader(`{"campaign_id":1,"amount":1000}`))
+	request = request.WithContext(context.WithValue(request.Context(), userKey, User{ID: 1, Role: "DONATUR"}))
+	response := httptest.NewRecorder()
+
+	simulateDonation(response, request)
+
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusNotFound)
+	}
+}
+
 func TestSimulateDonationRejectsInvalidAmount(t *testing.T) {
+	t.Setenv("ENABLE_DONATION_SIMULATION", "true")
 	request := httptest.NewRequest(http.MethodPost, "/donations/simulate", strings.NewReader(`{"campaign_id":1,"amount":0,"donor_name":"Donatur Tes","donor_email":"donatur@example.com","donor_phone":"+62812345678"}`))
+	request = request.WithContext(context.WithValue(request.Context(), userKey, User{ID: 1, Role: "DONATUR"}))
+	response := httptest.NewRecorder()
+
+	simulateDonation(response, request)
+
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusBadRequest)
+	}
+}
+
+func TestSimulateDonationRejectsAmountAboveMaximum(t *testing.T) {
+	t.Setenv("ENABLE_DONATION_SIMULATION", "true")
+	request := httptest.NewRequest(http.MethodPost, "/donations/simulate", strings.NewReader(`{"campaign_id":1,"amount":100000000001,"donor_name":"Donatur Tes","donor_email":"donatur@example.com","donor_phone":"081234567890"}`))
 	request = request.WithContext(context.WithValue(request.Context(), userKey, User{ID: 1, Role: "DONATUR"}))
 	response := httptest.NewRecorder()
 
@@ -417,6 +472,7 @@ func TestDonorContactValidation(t *testing.T) {
 }
 
 func TestSimulateDonationRejectsInvalidContact(t *testing.T) {
+	t.Setenv("ENABLE_DONATION_SIMULATION", "true")
 	request := httptest.NewRequest(http.MethodPost, "/donations/simulate", strings.NewReader(`{"campaign_id":1,"amount":10000,"donor_name":"Donatur Tes","donor_email":"bukan-email","donor_phone":"081234567890"}`))
 	request = request.WithContext(context.WithValue(request.Context(), userKey, User{ID: 1, Role: "DONATUR"}))
 	response := httptest.NewRecorder()
