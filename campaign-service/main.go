@@ -123,19 +123,11 @@ func main() {
 	}
 	defer db.Close()
 
-	pingCtx, cancelPing := context.WithTimeout(ctx, 10*time.Second)
-	defer cancelPing()
-	if err := db.Ping(pingCtx); err != nil {
+	if err := waitForDatabase(ctx, db, 30*time.Second); err != nil {
 		log.Fatalf("database tidak dapat diakses: %v", err)
 	}
-	if err := ensureOutboxSchema(ctx, db); err != nil {
-		log.Fatalf("gagal menyiapkan tabel outbox: %v", err)
-	}
-	if err := ensureCampaignEngagementSchema(ctx, db); err != nil {
-		log.Fatalf("gagal menyiapkan tabel pertanyaan dan update dana: %v", err)
-	}
-	if err := ensureMidtransSchema(ctx, db); err != nil {
-		log.Fatalf("gagal menyiapkan skema pembayaran: %v", err)
+	if err := ensureDatabaseSchemas(ctx, db); err != nil {
+		log.Fatalf("gagal menyiapkan skema database: %v", err)
 	}
 
 	var workerWG sync.WaitGroup
@@ -247,6 +239,120 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "service": "campaign", "database": "up"})
+}
+
+const schemaInitLockID int64 = 84202610
+
+func waitForDatabase(ctx context.Context, pool *pgxpool.Pool, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		pingCtx, cancelPing := context.WithTimeout(ctx, 3*time.Second)
+		lastErr = pool.Ping(pingCtx)
+		cancelPing()
+		if lastErr == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if time.Now().After(deadline) {
+			return lastErr
+		}
+		log.Printf("menunggu database siap: %v", lastErr)
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func ensureDatabaseSchemas(ctx context.Context, pool *pgxpool.Pool) error {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", schemaInitLockID); err != nil {
+		return err
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = conn.Exec(unlockCtx, "SELECT pg_advisory_unlock($1)", schemaInitLockID)
+	}()
+
+	if err := ensureBaseSchema(ctx, pool); err != nil {
+		return fmt.Errorf("tabel dasar: %w", err)
+	}
+	if err := ensureOutboxSchema(ctx, pool); err != nil {
+		return fmt.Errorf("tabel outbox: %w", err)
+	}
+	if err := ensureCampaignEngagementSchema(ctx, pool); err != nil {
+		return fmt.Errorf("tabel pertanyaan dan update dana: %w", err)
+	}
+	if err := ensureMidtransSchema(ctx, pool); err != nil {
+		return fmt.Errorf("skema pembayaran: %w", err)
+	}
+	return nil
+}
+
+func ensureBaseSchema(ctx context.Context, pool *pgxpool.Pool) error {
+	statements := []string{
+		`CREATE TABLE IF NOT EXISTS users (
+			id BIGSERIAL PRIMARY KEY,
+			name VARCHAR(100) NOT NULL,
+			email VARCHAR(150) UNIQUE NOT NULL,
+			password_hash TEXT NOT NULL,
+			role VARCHAR(20) NOT NULL CHECK (role IN ('DONATUR','PENGELOLA','ADMIN')),
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE TABLE IF NOT EXISTS campaigns (
+			id BIGSERIAL PRIMARY KEY,
+			title VARCHAR(100) NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			target BIGINT NOT NULL CHECK (target > 0),
+			collected BIGINT NOT NULL DEFAULT 0 CHECK (collected >= 0),
+			status VARCHAR(20) NOT NULL DEFAULT 'MENUNGGU' CHECK (status IN ('MENUNGGU','AKTIF','SELESAI','DITOLAK')),
+			owner_id BIGINT REFERENCES users(id),
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE TABLE IF NOT EXISTS donations (
+			id BIGSERIAL PRIMARY KEY,
+			campaign_id BIGINT NOT NULL REFERENCES campaigns(id),
+			donor_user_id BIGINT REFERENCES users(id),
+			payment_url TEXT,
+			donor_name VARCHAR(100) NOT NULL,
+			donor_email VARCHAR(150),
+			donor_phone VARCHAR(30),
+			amount BIGINT NOT NULL CHECK (amount > 0),
+			payment_reference VARCHAR(120) UNIQUE NOT NULL,
+			status VARCHAR(20) NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','SETTLEMENT','FAILED')),
+			midtrans_last_checked_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE TABLE IF NOT EXISTS campaign_media (
+			id BIGSERIAL PRIMARY KEY,
+			campaign_id BIGINT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+			media_type VARCHAR(10) NOT NULL CHECK (media_type IN ('IMAGE','VIDEO')),
+			content_type VARCHAR(50) NOT NULL CHECK (content_type IN ('image/jpeg','image/png','image/webp','video/mp4')),
+			file_data BYTEA NOT NULL,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_campaigns_status ON campaigns(status)`,
+		`CREATE INDEX IF NOT EXISTS idx_donations_created ON donations(created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_campaign_media_campaign ON campaign_media(campaign_id, id)`,
+	}
+	for _, statement := range statements {
+		if _, err := pool.Exec(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func buildSchema() graphql.Schema {

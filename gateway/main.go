@@ -317,22 +317,32 @@ func main() {
 		notification.Check(client)
 	}
 	checkRegistries()
-	warmupCtx, cancelWarmup := context.WithTimeout(ctx, 10*time.Second)
-	if _, err := tokens.Token(warmupCtx); err != nil {
-		cancelWarmup()
-		log.Fatalf("OAuth2/mTLS upstream belum siap: %v", err)
-	}
+	warmupCtx, cancelWarmup := context.WithTimeout(ctx, 4*time.Second)
+	_, warmupErr := tokens.Token(warmupCtx)
 	cancelWarmup()
-	log.Printf("OAuth2 Client Credentials berhasil diperoleh dari Campaign Service")
+	if warmupErr != nil {
+		log.Printf("OAuth2/mTLS upstream belum siap saat startup (akan dicoba ulang otomatis): %v", warmupErr)
+	} else {
+		log.Printf("OAuth2 Client Credentials berhasil diperoleh dari Campaign Service")
+	}
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
+		tokenWarmed := warmupErr == nil
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
 				checkRegistries()
+				if !tokenWarmed {
+					attemptCtx, cancelAttempt := context.WithTimeout(ctx, 4*time.Second)
+					if _, err := tokens.Token(attemptCtx); err == nil {
+						tokenWarmed = true
+						log.Printf("OAuth2 Client Credentials berhasil diperoleh dari Campaign Service")
+					}
+					cancelAttempt()
+				}
 			}
 		}
 	}()
