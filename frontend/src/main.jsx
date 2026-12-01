@@ -13,7 +13,10 @@ function consumeOAuthRedirect() {
   const error = params.get('oauth_error');
   if (token) localStorage.setItem('token', token);
   if (token || error) {
-    window.history.replaceState({}, document.title, `${window.location.pathname}${window.location.search}`);
+    const nextPath = error && window.location.pathname !== '/login'
+      ? '/login'
+      : `${window.location.pathname}${window.location.search}`;
+    window.history.replaceState({}, document.title, nextPath);
   }
   return error ? 'Login dengan Google gagal. Silakan coba lagi atau gunakan email.' : '';
 }

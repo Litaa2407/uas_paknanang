@@ -48,6 +48,28 @@ func TestGoogleLoginRedirect(t *testing.T) {
 	}
 }
 
+func TestGoogleRedirectAndCookieDefaults(t *testing.T) {
+	t.Setenv("GOOGLE_REDIRECT_URL", "")
+	t.Setenv("GOOGLE_COOKIE_SECURE", "")
+	t.Setenv("FRONTEND_URL", "https://frontend-production-666ac5dd.up.railway.app")
+
+	req := httptest.NewRequest(http.MethodGet, "/auth/google", nil)
+	gotRedirect := googleRedirectURL(req)
+	wantRedirect := "https://frontend-production-666ac5dd.up.railway.app/auth/google/callback"
+	if gotRedirect != wantRedirect {
+		t.Fatalf("googleRedirectURL() = %q, want %q", gotRedirect, wantRedirect)
+	}
+	if !googleCookieSecure(gotRedirect) {
+		t.Fatal("expected secure cookie when redirect URL is HTTPS and GOOGLE_COOKIE_SECURE is unset")
+	}
+
+	t.Setenv("FRONTEND_URL", "")
+	reqWithHost := httptest.NewRequest(http.MethodGet, "https://example.up.railway.app/auth/google", nil)
+	if got := googleRedirectURL(reqWithHost); got != "https://example.up.railway.app/auth/google/callback" {
+		t.Fatalf("googleRedirectURL(host fallback) = %q", got)
+	}
+}
+
 func TestMapMidtransStatus(t *testing.T) {
 	tests := []struct {
 		name        string

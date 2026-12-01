@@ -1242,24 +1242,48 @@ type googleUserProfile struct {
 	EmailVerified bool   `json:"email_verified"`
 }
 
-func googleRedirectURL() string {
+func frontendBaseURL(r *http.Request) *url.URL {
+	if raw := strings.TrimSpace(os.Getenv("FRONTEND_URL")); raw != "" {
+		if parsed, err := url.Parse(raw); err == nil && parsed.Scheme != "" && parsed.Host != "" {
+			return parsed
+		}
+	}
+	if r != nil {
+		host := strings.TrimSpace(r.Host)
+		if host != "" && !strings.Contains(host, ".railway.internal") {
+			scheme := "https"
+			if strings.HasPrefix(host, "localhost") || strings.HasPrefix(host, "127.0.0.1") {
+				scheme = "http"
+			}
+			return &url.URL{Scheme: scheme, Host: host}
+		}
+	}
+	fallback, _ := url.Parse("http://localhost:5173")
+	return fallback
+}
+
+func googleRedirectURL(r *http.Request) string {
 	redirectURL := strings.TrimSpace(os.Getenv("GOOGLE_REDIRECT_URL"))
 	if redirectURL != "" {
 		return redirectURL
 	}
-	frontendURL, err := url.Parse(strings.TrimSpace(os.Getenv("FRONTEND_URL")))
-	if err != nil || frontendURL.Scheme == "" || frontendURL.Host == "" {
-		return ""
+	target := frontendBaseURL(r)
+	target.Path = strings.TrimRight(target.Path, "/") + "/auth/google/callback"
+	target.RawQuery = ""
+	target.Fragment = ""
+	return target.String()
+}
+
+func googleCookieSecure(redirectURL string) bool {
+	if raw := strings.TrimSpace(os.Getenv("GOOGLE_COOKIE_SECURE")); raw != "" {
+		return strings.EqualFold(raw, "true")
 	}
-	frontendURL.Path = strings.TrimRight(frontendURL.Path, "/") + "/auth/google/callback"
-	frontendURL.RawQuery = ""
-	frontendURL.Fragment = ""
-	return frontendURL.String()
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(redirectURL)), "https://")
 }
 
 func googleLogin(w http.ResponseWriter, r *http.Request) {
 	clientID := strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID"))
-	redirectURL := googleRedirectURL()
+	redirectURL := googleRedirectURL(r)
 	if clientID == "" || strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_SECRET")) == "" || redirectURL == "" {
 		redirectGoogleError(w, r)
 		return
@@ -1277,7 +1301,7 @@ func googleLogin(w http.ResponseWriter, r *http.Request) {
 		Path:     "/auth/google/callback",
 		MaxAge:   600,
 		HttpOnly: true,
-		Secure:   strings.EqualFold(os.Getenv("GOOGLE_COOKIE_SECURE"), "true"),
+		Secure:   googleCookieSecure(redirectURL),
 		SameSite: http.SameSiteLaxMode,
 	})
 
@@ -1293,8 +1317,9 @@ func googleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func googleCallback(w http.ResponseWriter, r *http.Request) {
+	redirectURL := googleRedirectURL(r)
 	if r.URL.Query().Get("error") != "" {
-		clearGoogleStateCookie(w)
+		clearGoogleStateCookie(w, redirectURL)
 		redirectGoogleError(w, r)
 		return
 	}
@@ -1302,16 +1327,15 @@ func googleCallback(w http.ResponseWriter, r *http.Request) {
 	stateCookie, err := r.Cookie("google_oauth_state")
 	state := r.URL.Query().Get("state")
 	if err != nil || state == "" || subtle.ConstantTimeCompare([]byte(stateCookie.Value), []byte(state)) != 1 {
-		clearGoogleStateCookie(w)
+		clearGoogleStateCookie(w, redirectURL)
 		redirectGoogleError(w, r)
 		return
 	}
-	clearGoogleStateCookie(w)
+	clearGoogleStateCookie(w, redirectURL)
 
 	code := strings.TrimSpace(r.URL.Query().Get("code"))
 	clientID := strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID"))
 	clientSecret := strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_SECRET"))
-	redirectURL := googleRedirectURL()
 	if code == "" || clientID == "" || clientSecret == "" || redirectURL == "" {
 		redirectGoogleError(w, r)
 		return
@@ -1469,32 +1493,27 @@ func findOrCreateGoogleUser(ctx context.Context, profile googleUserProfile) (Use
 	return User{}, err
 }
 
-func clearGoogleStateCookie(w http.ResponseWriter) {
+func clearGoogleStateCookie(w http.ResponseWriter, redirectURL string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     "google_oauth_state",
 		Value:    "",
 		Path:     "/auth/google/callback",
 		MaxAge:   -1,
 		HttpOnly: true,
-		Secure:   strings.EqualFold(os.Getenv("GOOGLE_COOKIE_SECURE"), "true"),
+		Secure:   googleCookieSecure(redirectURL),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
 
 func redirectGoogleToken(w http.ResponseWriter, r *http.Request, token string) {
-	target, err := url.Parse(strings.TrimSpace(os.Getenv("FRONTEND_URL")))
-	if err != nil || target.Scheme == "" || target.Host == "" {
-		target, _ = url.Parse("http://localhost:5173")
-	}
+	target := frontendBaseURL(r)
 	target.Fragment = "oauth_token=" + token
 	http.Redirect(w, r, target.String(), http.StatusSeeOther)
 }
 
 func redirectGoogleError(w http.ResponseWriter, r *http.Request) {
-	target, err := url.Parse(strings.TrimSpace(os.Getenv("FRONTEND_URL")))
-	if err != nil || target.Scheme == "" || target.Host == "" {
-		target, _ = url.Parse("http://localhost:5173")
-	}
+	target := frontendBaseURL(r)
+	target.Path = strings.TrimRight(target.Path, "/") + "/login"
 	target.Fragment = "oauth_error=google_login_failed"
 	http.Redirect(w, r, target.String(), http.StatusSeeOther)
 }
